@@ -62,6 +62,7 @@ Build flags:
   --lock <file>       lock file (default "xgate.lock" with --manifest)
   --no-lock           do not write a lock file
   --tags <tags>       extra go build tags
+  --ldflags <flags>   extra go build -ldflags value
   --keep              keep the temporary build directory
 `)
 	os.Exit(2)
@@ -75,6 +76,7 @@ func buildCmd(args []string) {
 	lockPath := fs.String("lock", "", "lock file")
 	noLock := fs.Bool("no-lock", false, "do not write a lock file")
 	tags := fs.String("tags", "", "extra go build tags")
+	ldflags := fs.String("ldflags", "", "extra go build -ldflags value")
 	keep := fs.Bool("keep", false, "keep temporary build directory")
 	var with stringList
 	fs.Var(&with, "with", "module[@version][=replacement]")
@@ -136,12 +138,12 @@ func buildCmd(args []string) {
 			lock = "xgate.lock"
 		}
 	}
-	if err := build(root, module, *output, mods, *tags, *keep, lock); err != nil {
+	if err := build(root, module, *output, mods, *tags, *ldflags, *keep, lock); err != nil {
 		fatal(err)
 	}
 }
 
-func build(root, module, output string, mods []moduleSpec, tags string, keep bool, lockPath string) error {
+func build(root, module, output string, mods []moduleSpec, tags, ldflags string, keep bool, lockPath string) error {
 	dir, err := os.MkdirTemp("", "xgate-build-*")
 	if err != nil {
 		return err
@@ -188,6 +190,9 @@ func build(root, module, output string, mods []moduleSpec, tags string, keep boo
 	args := []string{"build", "-trimpath", "-o", out}
 	if tags != "" {
 		args = append(args, "-tags", tags)
+	}
+	if ldflags != "" {
+		args = append(args, "-ldflags", ldflags)
 	}
 	args = append(args, ".")
 	if err := run(dir, "go", args...); err != nil {
