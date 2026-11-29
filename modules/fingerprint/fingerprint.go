@@ -126,13 +126,27 @@ func (m *module) HTTP3ConnContext(ctx context.Context, c *quic.Conn) context.Con
 	if !m.enabled || m.quic == nil || c == nil {
 		return ctx
 	}
-	ja4, ja3, ok := m.quic.Get(c.RemoteAddr().String())
-	if !ok {
+	return m.http3Context(ctx, c.RemoteAddr().String())
+}
+
+// http3Context вынесен из HTTP3ConnContext ради теста: quic.Conn руками не собрать.
+func (m *module) http3Context(ctx context.Context, addr string) context.Context {
+	if !m.enabled || m.quic == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, ctxKey{}, &holder{v: fpValues{
-		ja4v: []string{ja4}, ja3v: []string{ja3}, srcv: []string{sourceGateway},
-	}})
+	ja4, ja3, ok := m.quic.Get(addr)
+	if !ok || (ja4 == "" && ja3 == "") {
+		// ClientHello не собрался — отпечатка нет, а не пустой заголовок.
+		return ctx
+	}
+	v := fpValues{srcv: []string{sourceGateway}}
+	if ja4 != "" {
+		v.ja4v = []string{ja4}
+	}
+	if ja3 != "" {
+		v.ja3v = []string{ja3}
+	}
+	return context.WithValue(ctx, ctxKey{}, &holder{v: v})
 }
 
 // ConnContext кладёт отпечаток в контекст соединения: один раз на соединение,

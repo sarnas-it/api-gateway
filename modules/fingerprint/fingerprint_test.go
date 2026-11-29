@@ -157,3 +157,37 @@ func TestConcurrentRequestsShareFingerprint(t *testing.T) {
 		<-done
 	}
 }
+
+// Несобранный ClientHello в QUIC не должен давать пустые X-JA4/X-FP-Source:
+// апстрим различает «отпечатка нет» и «шлюз посчитал пусто».
+func TestHTTP3EmptyFingerprintNoHeaders(t *testing.T) {
+	m := newModule()
+	m.quic.Set("10.0.0.1:1234", "", "")
+
+	var got4, gotS string
+	h := m.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got4, gotS = r.Header.Get("X-JA4"), r.Header.Get("X-FP-Source")
+	}))
+	req := httptest.NewRequest("GET", "/", nil)
+	req = req.WithContext(m.http3Context(req.Context(), "10.0.0.1:1234"))
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if got4 != "" || gotS != "" {
+		t.Fatalf("X-JA4 = %q, X-FP-Source = %q, ожидались пустые", got4, gotS)
+	}
+}
+
+func TestHTTP3FingerprintHeaders(t *testing.T) {
+	m := newModule()
+	m.quic.Set("10.0.0.1:1234", "q13d0105h2_0f2cb44170f4_675b29d69375", "deadbeef")
+
+	var got4, got3, gotS string
+	h := m.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got4, got3, gotS = r.Header.Get("X-JA4"), r.Header.Get("X-JA3"), r.Header.Get("X-FP-Source")
+	}))
+	req := httptest.NewRequest("GET", "/", nil)
+	req = req.WithContext(m.http3Context(req.Context(), "10.0.0.1:1234"))
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if got4 != "q13d0105h2_0f2cb44170f4_675b29d69375" || got3 != "deadbeef" || gotS != "gateway" {
+		t.Fatalf("заголовки = %q %q %q", got4, got3, gotS)
+	}
+}
