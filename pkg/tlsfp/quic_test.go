@@ -136,3 +136,52 @@ func BenchmarkFullPath(b *testing.B) {
 		reg.Add("127.0.0.1:1", segs)
 	}
 }
+
+// CRYPTO после ACK: второй Initial quic-go обычно содержит ACK, и раньше
+// разбор на нём останавливался, теряя ClientHello.
+func TestParseFramesACKBeforeCrypto(t *testing.T) {
+	ack := []byte{0x02, 0x01, 0x00, 0x00, 0x00}
+	crypto := []byte{0x06, 0x00, 0x04, 1, 2, 3, 4}
+
+	for name, frames := range map[string][]byte{
+		"ACK+CRYPTO": append(append([]byte{}, ack...), crypto...),
+		"CRYPTO+ACK": append(append([]byte{}, crypto...), ack...),
+	} {
+		segs, err := parseFrames(frames)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(segs) != 1 || string(segs[0].data) != string(crypto[3:]) {
+			t.Fatalf("%s: сегменты = %+v, ожидался один CRYPTO", name, segs)
+		}
+	}
+}
+
+// Повтор CRYPTO с тем же смещением и большей длиной должен заменить короткий
+// кусок, иначе ClientHello не собирается никогда.
+func TestMergeSegmentsLongerWins(t *testing.T) {
+	got := mergeSegments(
+		[]cryptoSegment{{offset: 0, data: []byte{1, 2, 3}}},
+		[]cryptoSegment{{offset: 0, data: []byte{1, 2, 3, 4, 5}}},
+	)
+	if len(got) != 1 || len(got[0].data) != 5 {
+		t.Fatalf("сегменты = %+v, ожидался один длиной 5", got)
+	}
+	// Короткий повтор не должен затирать длинный.
+	got = mergeSegments(got, []cryptoSegment{{offset: 0, data: []byte{1}}})
+	if len(got) != 1 || len(got[0].data) != 5 {
+		t.Fatalf("короткий повтор затёр длинный: %+v", got)
+	}
+}
+
+func TestInitialKeysV2(t *testing.T) {
+	if string(initialSalt(quicVersion2)) == string(initialSalt(quicVersion1)) {
+		t.Fatal("для QUIC v2 нужна своя соль")
+	}
+	if got := initialLabel(quicVersion2, "key"); got != "quicv2 key" {
+		t.Fatalf("метка v2 = %q", got)
+	}
+	if got := initialLabel(quicVersion1, "key"); got != "quic key" {
+		t.Fatalf("метка v1 = %q", got)
+	}
+}

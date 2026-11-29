@@ -54,3 +54,25 @@ func TestQUICListenerCapturesInitial(t *testing.T) {
 		t.Fatal("не-Initial пакет не должен давать отпечаток")
 	}
 }
+
+func TestQUICRegistryLimitAndTTL(t *testing.T) {
+	reg := NewQUICRegistry()
+	reg.max = 2
+	reg.ttl = 10 * time.Millisecond
+
+	if reg.Add("a:1", []cryptoSegment{{offset: 0, data: []byte{1}}}) {
+		t.Fatal("неполный hello не должен давать отпечаток")
+	}
+	reg.Add("b:2", []cryptoSegment{{offset: 0, data: []byte{1}}})
+	reg.Add("c:3", []cryptoSegment{{offset: 0, data: []byte{1}}})
+	if got := reg.Len(); got > reg.max {
+		t.Fatalf("в реестре %d записей при пределе %d", got, reg.max)
+	}
+
+	// Записи старше TTL убираются ближайшей уборкой, даже если их никто не читал.
+	time.Sleep(20 * time.Millisecond)
+	reg.Add("d:4", []cryptoSegment{{offset: 0, data: []byte{1}}})
+	if _, _, ok := reg.Get("a:1"); ok {
+		t.Fatal("просроченная запись осталась в реестре")
+	}
+}

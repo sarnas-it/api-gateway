@@ -4,60 +4,121 @@ package tlsfp
 // уходит дальше без изменений.
 
 import (
+	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 // QUICRegistry хранит отпечатки по адресу клиента до первого запроса.
 // Ключ — адрес: соединение QUIC одно на пару адресов до миграции.
 type QUICRegistry struct {
-	m sync.Map // string → quicFP
+	m sync.Map // string → *quicFP
+
+	max int
+	ttl time.Duration
+	n   atomic.Int64
+	// last — время последней уборки: просроченные записи убираются не только
+	// при чтении, иначе брошенные handshake копятся без границы.
+	last atomic.Int64
 }
 
+const (
+	quicRegistryMax = 16384
+	quicRegistryTTL = time.Minute
+)
+
 type quicFP struct {
+	mu   sync.Mutex
 	segs []cryptoSegment // накопленные куски ClientHello: он может прийти в двух пакетах
 	ja4  string
 	ja3  string
 	at   time.Time
 }
 
+// NewQUICRegistry создаёт реестр с жёстким пределом записей и TTL.
+func NewQUICRegistry() *QUICRegistry {
+	return &QUICRegistry{max: quicRegistryMax, ttl: quicRegistryTTL}
+}
+
 // Add складывает CRYPTO-сегменты по адресу и, если ClientHello собрался,
 // считает отпечаток. Возвращает true, когда отпечаток готов.
 func (r *QUICRegistry) Add(addr string, segs []cryptoSegment) bool {
-	v, _ := r.m.LoadOrStore(addr, quicFP{at: time.Now()})
-	f := v.(quicFP)
+	now := time.Now()
+	r.sweep(now)
+	v, loaded := r.m.LoadOrStore(addr, &quicFP{at: now})
+	if !loaded {
+		if r.n.Add(1) > int64(r.max) {
+			r.n.Add(-1)
+			r.m.Delete(addr)
+			return false
+		}
+	}
+	f := v.(*quicFP)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.segs = mergeSegments(f.segs, segs)
-	f.at = time.Now()
+	f.at = now
 	rec, err := AssembleHello(f.segs)
 	if err != nil {
-		r.m.Store(addr, f)
 		return false
 	}
-	h, perr := ParseClientHello(rec)
-	if perr != nil {
-		r.m.Store(addr, f)
+	h, err := ParseClientHello(rec)
+	if err != nil {
 		return false
 	}
-	f.ja4 = h.JA4()
+	f.ja4 = h.JA4QUIC()
 	f.ja3 = sumMD5(h.String())
-	r.m.Store(addr, f)
 	return true
 }
 
+// sweep убирает записи старше TTL, не чаще раза в TTL.
+func (r *QUICRegistry) sweep(now time.Time) {
+	last := r.last.Load()
+	ns := now.UnixNano()
+	if ns-last < int64(r.ttl) {
+		return
+	}
+	if !r.last.CompareAndSwap(last, ns) {
+		return
+	}
+	r.m.Range(func(k, v any) bool {
+		f := v.(*quicFP)
+		f.mu.Lock()
+		stale := now.Sub(f.at) > r.ttl
+		f.mu.Unlock()
+		if stale && r.m.CompareAndDelete(k, v) {
+			r.n.Add(-1)
+		}
+		return true
+	})
+}
+
 // mergeSegments объединяет куски по смещению: повторные Initial-пакеты
-// приходят при потере и не должны дублировать данные.
+// приходят при потере и не должны дублировать или затирать данные.
 func mergeSegments(dst, add []cryptoSegment) []cryptoSegment {
 	out := append([]cryptoSegment(nil), dst...)
 	for _, s := range add {
-		dup := false
-		for _, e := range out {
-			if e.offset == s.offset && len(e.data) == len(s.data) {
-				dup = true
+		skip := false
+		for i, e := range out {
+			if e.offset == s.offset {
+				// Повтор с тем же смещением: длинный кусок заменяет короткий,
+				// иначе навсегда остаётся дырка и hello не собирается.
+				if len(s.data) > len(e.data) {
+					out[i] = s
+				}
+				skip = true
+				break
+			}
+			// Новый кусок целиком покрыт накопленным — дубль.
+			if s.offset > e.offset && s.offset+uint64(len(s.data)) <= e.offset+uint64(len(e.data)) {
+				skip = true
 				break
 			}
 		}
-		if !dup {
+		if !skip {
 			out = append(out, s)
 		}
 	}
@@ -69,12 +130,22 @@ func mergeSegments(dst, add []cryptoSegment) []cryptoSegment {
 	return out
 }
 
-// NewQUICRegistry создаёт реестр.
-func NewQUICRegistry() *QUICRegistry { return &QUICRegistry{} }
-
 // Set записывает отпечаток.
 func (r *QUICRegistry) Set(addr, ja4, ja3 string) {
-	r.m.Store(addr, quicFP{ja4: ja4, ja3: ja3, at: time.Now()})
+	now := time.Now()
+	v, loaded := r.m.LoadOrStore(addr, &quicFP{at: now})
+	if !loaded {
+		if r.n.Add(1) > int64(r.max) {
+			r.n.Add(-1)
+			r.m.Delete(addr)
+			return
+		}
+	}
+	f := v.(*quicFP)
+	f.mu.Lock()
+	f.segs = nil
+	f.ja4, f.ja3, f.at = ja4, ja3, now
+	f.mu.Unlock()
 }
 
 // Get отдаёт отпечаток и удаляет запись: он нужен одному соединению один раз.
@@ -83,12 +154,18 @@ func (r *QUICRegistry) Get(addr string) (ja4, ja3 string, ok bool) {
 	if !loaded {
 		return "", "", false
 	}
-	f := v.(quicFP)
-	if time.Since(f.at) > time.Minute {
+	r.n.Add(-1)
+	f := v.(*quicFP)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if time.Since(f.at) > r.ttl {
 		return "", "", false
 	}
 	return f.ja4, f.ja3, true
 }
+
+// Len — сколько записей сейчас в реестре (для тестов и метрик).
+func (r *QUICRegistry) Len() int { return int(r.n.Load()) }
 
 // QUICListener оборачивает UDP-соединение: на каждом Initial-пакете считает
 // отпечаток, остальные пакеты не трогает. Разбор идёт на копии данных.
@@ -116,6 +193,9 @@ func NewQUICListener(conn net.PacketConn, reg *QUICRegistry, onReject func(error
 	return l
 }
 
+// errNotUDP — нижележащее соединение не UDP: OOB-оптимизации недоступны.
+var errNotUDP = errors.New("tlsfp: соединение не UDP")
+
 // SetReadBuffer пробрасывает настройку буфера в настоящий сокет: quic-go
 // ищет метод на том PacketConn, который ему дали. Без проксирования он не
 // может выставить буферы (нужно мегабайты вместо сотен килобайт) и теряет
@@ -135,6 +215,42 @@ func (l *QUICListener) SetWriteBuffer(n int) error {
 	return nil
 }
 
+// SyscallConn, ReadMsgUDP и WriteMsgUDP делают обёртку OOBCapablePacketConn:
+// иначе quic-go отключает batch-чтение, ECN и GSO и пишет предупреждение.
+// Чтение через ReadMsgUDP тоже проходит через разбор — иначе отпечатков не
+// было бы там, где quic-go выбрал OOB-путь.
+func (l *QUICListener) SyscallConn() (syscall.RawConn, error) {
+	c, ok := l.PacketConn.(syscall.Conn)
+	if !ok {
+		return nil, errNotUDP
+	}
+	return c.SyscallConn()
+}
+
+func (l *QUICListener) ReadMsgUDP(b, oob []byte) (n, oobn, flags int, addr *net.UDPAddr, err error) {
+	c, ok := l.PacketConn.(interface {
+		ReadMsgUDP([]byte, []byte) (int, int, int, *net.UDPAddr, error)
+	})
+	if !ok {
+		return 0, 0, 0, nil, errNotUDP
+	}
+	n, oobn, flags, addr, err = c.ReadMsgUDP(b, oob)
+	if err == nil && n > 0 {
+		l.observe(b[:n], addr)
+	}
+	return n, oobn, flags, addr, err
+}
+
+func (l *QUICListener) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oobn int, err error) {
+	c, ok := l.PacketConn.(interface {
+		WriteMsgUDP([]byte, []byte, *net.UDPAddr) (int, int, error)
+	})
+	if !ok {
+		return 0, 0, errNotUDP
+	}
+	return c.WriteMsgUDP(b, oob, addr)
+}
+
 // Registry отдаёт реестр, чтобы обработчики искали отпечаток по адресу.
 func (l *QUICListener) Registry() *QUICRegistry { return l.reg }
 
@@ -144,20 +260,26 @@ func (l *QUICListener) ReadFrom(p []byte) (int, net.Addr, error) {
 	if err != nil || n <= 0 || addr == nil {
 		return n, addr, err
 	}
+	l.observe(p[:n], addr)
+	return n, addr, nil
+}
+
+// observe разбирает Initial-пакет и складывает CRYPTO-сегменты по адресу.
+func (l *QUICListener) observe(p []byte, addr net.Addr) {
+	if len(p) == 0 || addr == nil {
+		return
+	}
 	// Короткий заголовок и мусор отсекаются по первому байту: Initial всегда
 	// длинный (0x80) и с типом 0.
 	if p[0]&0x80 == 0 || (p[0]>>4)&0x03 != 0 {
-		return n, addr, nil
+		return
 	}
-	_, segs, perr := l.parseInitial(p[:n])
-	if perr != nil {
-		l.onReject(perr)
-		return n, addr, nil
+	_, segs, err := l.parseInitial(p)
+	if err != nil {
+		l.onReject(err)
+		return
 	}
 	// ClientHello может занимать несколько пакетов: складываем куски и
 	// пытаемся собрать на каждом. Готовый отпечаток заберёт ConnContext.
-	if !l.reg.Add(addr.String(), segs) {
-		return n, addr, nil
-	}
-	return n, addr, nil
+	l.reg.Add(addr.String(), segs)
 }

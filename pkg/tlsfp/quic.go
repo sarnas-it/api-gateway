@@ -20,10 +20,39 @@ import (
 	"sync"
 )
 
-// initialSalt — соль из RFC 9001 §5.2. Все QUIC-клиенты используют её.
-var initialSalt = []byte{
-	0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
-	0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+// Соли Initial из RFC 9001 §5.2 (v1) и RFC 9369 §3.3.1 (v2). Клиент может
+// выбрать любую из версий, которую поддерживает quic-go.
+var (
+	initialSaltV1 = []byte{
+		0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+		0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+	}
+	initialSaltV2 = []byte{
+		0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93,
+		0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
+	}
+)
+
+// Версии QUIC, для которых мы умеем выводить ключи Initial.
+const (
+	quicVersion1 uint32 = 0x00000001
+	quicVersion2 uint32 = 0x6b3343cf
+)
+
+// initialSalt выбирает соль по версии.
+func initialSalt(version uint32) []byte {
+	if version == quicVersion2 {
+		return initialSaltV2
+	}
+	return initialSaltV1
+}
+
+// initialLabel — префикс меток HKDF: в QUIC v2 метки переименованы.
+func initialLabel(version uint32, label string) string {
+	if version == quicVersion2 {
+		return "quicv2 " + label
+	}
+	return "quic " + label
 }
 
 // ErrNotQUIC — пакет не похож на QUIC Initial.
@@ -43,10 +72,11 @@ func hkdfExpandLabel(secret []byte, label string, length int) ([]byte, error) {
 	return hkdf.Expand(sha256.New, secret, string(info), length)
 }
 
-// keyID — ключ кеша: DCID длиной до 20 байт, без выделения строки.
+// keyID — ключ кеша: версия QUIC и DCID длиной до 20 байт, без выделения строки.
 type keyID struct {
-	n uint8
-	b [20]byte
+	version uint32
+	n       uint8
+	b       [20]byte
 }
 
 // InitialKeys — готовые ключи одного DCID: AEAD, iv и шифр для header protection.
@@ -70,8 +100,9 @@ func NewKeyCache() *KeyCache {
 	return &KeyCache{m: make(map[keyID]*InitialKeys, 64), max: 4096}
 }
 
-func keyOf(dcid []byte) keyID {
+func keyOf(version uint32, dcid []byte) keyID {
 	var id keyID
+	id.version = version
 	if len(dcid) > len(id.b) {
 		dcid = dcid[:len(id.b)]
 	}
@@ -81,18 +112,18 @@ func keyOf(dcid []byte) keyID {
 }
 
 // Get отдаёт ключи из кеша или выводит их и запоминает.
-func (c *KeyCache) Get(dcid []byte) (*InitialKeys, error) {
+func (c *KeyCache) Get(version uint32, dcid []byte) (*InitialKeys, error) {
 	if c == nil {
-		return deriveInitial(dcid)
+		return deriveInitial(version, dcid)
 	}
-	id := keyOf(dcid)
+	id := keyOf(version, dcid)
 	c.mu.Lock()
 	k, ok := c.m[id]
 	c.mu.Unlock()
 	if ok {
 		return k, nil
 	}
-	k, err := deriveInitial(dcid)
+	k, err := deriveInitial(version, dcid)
 	if err != nil {
 		return nil, err
 	}
@@ -109,8 +140,8 @@ func (c *KeyCache) Get(dcid []byte) (*InitialKeys, error) {
 }
 
 // deriveInitial выводит ключи и собирает из них AEAD и шифр.
-func deriveInitial(dcid []byte) (*InitialKeys, error) {
-	key, iv, hp, err := initialKeys(dcid)
+func deriveInitial(version uint32, dcid []byte) (*InitialKeys, error) {
+	key, iv, hp, err := initialKeys(version, dcid)
 	if err != nil {
 		return nil, err
 	}
@@ -132,8 +163,8 @@ func deriveInitial(dcid []byte) (*InitialKeys, error) {
 }
 
 // initialKeys выводит ключи Initial для направления клиента.
-func initialKeys(dcid []byte) (key, iv, hp []byte, err error) {
-	secret, err := hkdf.Extract(sha256.New, dcid, initialSalt)
+func initialKeys(version uint32, dcid []byte) (key, iv, hp []byte, err error) {
+	secret, err := hkdf.Extract(sha256.New, dcid, initialSalt(version))
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -141,13 +172,13 @@ func initialKeys(dcid []byte) (key, iv, hp []byte, err error) {
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if key, err = hkdfExpandLabel(clientSecret, "quic key", 16); err != nil {
+	if key, err = hkdfExpandLabel(clientSecret, initialLabel(version, "key"), 16); err != nil {
 		return nil, nil, nil, err
 	}
-	if iv, err = hkdfExpandLabel(clientSecret, "quic iv", 12); err != nil {
+	if iv, err = hkdfExpandLabel(clientSecret, initialLabel(version, "iv"), 12); err != nil {
 		return nil, nil, nil, err
 	}
-	if hp, err = hkdfExpandLabel(clientSecret, "quic hp", 16); err != nil {
+	if hp, err = hkdfExpandLabel(clientSecret, initialLabel(version, "hp"), 16); err != nil {
 		return nil, nil, nil, err
 	}
 	return key, iv, hp, nil
@@ -195,7 +226,6 @@ func ParseInitialCached(pkt []byte, cache *KeyCache) (dcid []byte, segments []cr
 		return nil, nil, ErrNotQUIC
 	}
 	version := binary.BigEndian.Uint32(pkt[1:5])
-	_ = version
 	off := 5
 	dcidLen := int(pkt[off])
 	off++
@@ -227,7 +257,7 @@ func ParseInitialCached(pkt []byte, cache *KeyCache) (dcid []byte, segments []cr
 	if pnOffset+4+16 > len(pkt) {
 		return nil, nil, ErrNotQUIC
 	}
-	keys, err := cache.Get(dcid)
+	keys, err := cache.Get(version, dcid)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -281,9 +311,14 @@ func parseFrames(b []byte) ([]cryptoSegment, error) {
 		}
 		off = next
 		switch typ {
-		case 0x00: // PADDING
+		case 0x00, 0x01: // PADDING, PING
 			continue
-		case 0x01: // PING
+		case 0x02: // ACK
+			next, err = skipACK(b, off)
+			if err != nil {
+				return out, nil
+			}
+			off = next
 			continue
 		case 0x06: // CRYPTO
 			frameOff, n, err := readVarint(b, off)
@@ -302,6 +337,36 @@ func parseFrames(b []byte) ([]cryptoSegment, error) {
 		}
 	}
 	return out, nil
+}
+
+// skipACK пропускает ACK-фрейм: largest, delay, число диапазонов, первый
+// диапазон и пары gap/length. Без этого CRYPTO, идущий после ACK во втором
+// Initial-пакете, не попадает в отпечаток.
+func skipACK(b []byte, off int) (int, error) {
+	var err error
+	if _, off, err = readVarint(b, off); err != nil { // largest acknowledged
+		return off, err
+	}
+	if _, off, err = readVarint(b, off); err != nil { // ack delay
+		return off, err
+	}
+	rangeCount, off, err := readVarint(b, off)
+	if err != nil {
+		return off, err
+	}
+	if _, off, err = readVarint(b, off); err != nil { // first ack range
+		return off, err
+	}
+	// Пар ограничено длиной пакета: мусор в счётчике не должен крутить цикл.
+	for i := uint64(0); i < rangeCount && off < len(b); i++ {
+		if _, off, err = readVarint(b, off); err != nil {
+			return off, err
+		}
+		if _, off, err = readVarint(b, off); err != nil {
+			return off, err
+		}
+	}
+	return off, nil
 }
 
 // AssembleHello собирает ClientHello из сегментов и возвращает TLS-запись,
