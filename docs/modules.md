@@ -8,7 +8,7 @@
 | `code.sarnas.ru/xgate-modules/dns-route53` | DNS-01 | `region`, `profile`, `access_key_id`, `secret_access_key`, `session_token`, `max_retries` | ✅ сборка/тесты |
 | `code.sarnas.ru/xgate-modules/apikey` | auth-коннектор | `keys` (`id:secret[:roles]`), `header` (по умолчанию `X-API-Key`) | ✅ сборка/тесты |
 | `code.sarnas.ru/xgate-modules/discovery-file` | discovery | `path`, `interval` (по умолчанию `5s`) | ✅ сборка/тесты |
-| `code.sarnas.ru/xgate-modules/fingerprint` | HTTP middleware + слушатель + UDP | `enabled`, `ja4_header`, `ja3_header`, `source_header` | ✅ сборка/тесты, [описание](fingerprint.md) |
+| `code.sarnas.ru/xgate-modules/fingerprint` | HTTP middleware + слушатель + UDP | `enabled`, `ja4_header`, `ja3_header`, `source_header` | ✅ сборка/тесты, отдельный релиз `api-gateway-fp`, [описание](fingerprint.md) |
 | `code.sarnas.ru/xgate-modules/example` | HTTP middleware | `header` | шаблон |
 
 ## Как добавить модуль

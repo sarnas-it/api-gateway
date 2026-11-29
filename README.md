@@ -698,12 +698,27 @@ Socket монтируется **read-only**, клиент делает толь�
 
 ## Docker
 
+Стандартный образ — ядро без отпечатков:
+
 ```bash
 docker build -t api-gateway .
 docker run -p 8080:8080 \
   -v $(pwd)/config.local.yaml:/etc/proxy/config.yaml \
   api-gateway
 ```
+
+Образ с отпечатками JA3/JA4 — отдельный релиз `api-gateway-fp`:
+
+```bash
+docker build --build-arg WITH_FINGERPRINT=true \
+  --build-arg GIT_SHA=$(git rev-parse HEAD) \
+  -t api-gateway:fp .
+```
+
+Оба образа собираются из одного коммита, но это разные релизы: в fp-варианте
+апстрим получает `X-JA4`/`X-JA3`/`X-FP-Source`, в стандартном этих заголовков
+нет. Подробности и правила именования — в
+[`docs/fingerprint.md`](docs/fingerprint.md#релизы-два-варианта).
 
 ## Наблюдаемость: метрики, логи, трейсинг, admin API
 
