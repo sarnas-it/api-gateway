@@ -39,3 +39,8 @@ Thumbs.db
 tmp/
 vendor/
 .vscode/
+
+# Бинарники стендов (собираются локально: go build в tools/<name>)
+tools/fplab/fplab
+tools/h3load/h3load
+tools/h3probe/h3probe
