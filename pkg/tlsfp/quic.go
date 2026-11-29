@@ -228,8 +228,19 @@ func ParseInitial(pkt []byte) ([]byte, []cryptoSegment, error) {
 	return ParseInitialCached(pkt, nil)
 }
 
-// ParseInitialCached — то же, но ключи берутся из кеша по DCID.
-func ParseInitialCached(pkt []byte, cache *KeyCache) (dcid []byte, segments []cryptoSegment, err error) {
+// ParseInitialCached — то же, но ключи берутся из кеша по DCID пакета.
+func ParseInitialCached(pkt []byte, cache *KeyCache) ([]byte, []cryptoSegment, error) {
+	return parseInitial(pkt, cache, nil)
+}
+
+// parseInitialWithKey расшифровывает Initial ключами первого Initial клиента:
+// второй пакет приходит уже с DCID сервера, и ключи из него не выводятся
+// (RFC 9001 §5.2).
+func parseInitialWithKey(pkt []byte, cache *KeyCache, keyDCID []byte) ([]byte, []cryptoSegment, error) {
+	return parseInitial(pkt, cache, keyDCID)
+}
+
+func parseInitial(pkt []byte, cache *KeyCache, keyDCID []byte) (dcid []byte, segments []cryptoSegment, err error) {
 	if len(pkt) < 7 || pkt[0]&0x80 == 0 {
 		return nil, nil, ErrNotQUIC
 	}
@@ -269,7 +280,13 @@ func ParseInitialCached(pkt []byte, cache *KeyCache) (dcid []byte, segments []cr
 	if pnOffset+4+16 > len(pkt) {
 		return nil, nil, ErrNotQUIC
 	}
-	keys, err := cache.Get(version, dcid)
+	// Ключи Initial выводятся из DCID первого Initial клиента; у второго
+	// пакета DCID уже серверный, но шифр тот же.
+	keyID := dcid
+	if len(keyDCID) > 0 {
+		keyID = keyDCID
+	}
+	keys, err := cache.Get(version, keyID)
 	if err != nil {
 		return nil, nil, err
 	}

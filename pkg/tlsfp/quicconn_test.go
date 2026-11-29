@@ -142,3 +142,15 @@ func TestQUICListenerReadBatch(t *testing.T) {
 		t.Fatal("отпечаток не снят на batch-пути")
 	}
 }
+
+func TestRegistryRemembersFirstDCID(t *testing.T) {
+	r := NewQUICRegistry()
+	r.RememberDCID("a:1", []byte{1, 2, 3})
+	r.RememberDCID("a:1", []byte{4, 5, 6})
+	if got := r.KeyDCID("a:1"); string(got) != string([]byte{1, 2, 3}) {
+		t.Fatalf("DCID = %x, ожидался первый", got)
+	}
+	if got := r.KeyDCID("b:2"); got != nil {
+		t.Fatalf("для чужого адреса вернулся DCID %x", got)
+	}
+}

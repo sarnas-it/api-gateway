@@ -185,3 +185,85 @@ func TestInitialKeysV2(t *testing.T) {
 		t.Fatalf("метка v1 = %q", got)
 	}
 }
+
+// appendVarint пишет QUIC varint (RFC 9000 §16).
+func appendVarint(dst []byte, v uint64) []byte {
+	switch {
+	case v < 1<<6:
+		return append(dst, byte(v))
+	case v < 1<<14:
+		return append(dst, 0x40|byte(v>>8), byte(v))
+	case v < 1<<30:
+		return append(dst, 0x80|byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+	default:
+		return append(dst, 0xc0|byte(v>>56), byte(v>>48), byte(v>>40), byte(v>>32),
+			byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+	}
+}
+
+// buildClientInitial шифрует CRYPTO с hello в Initial: в заголовок пишется
+// headerDCID, ключи выводятся из keyDCID. Так выглядит второй Initial клиента,
+// у которого DCID уже серверный.
+func buildClientInitial(t *testing.T, headerDCID, keyDCID, helloRecord []byte) []byte {
+	t.Helper()
+	hs := helloRecord[5:] // handshake без TLS-заголовка записи
+
+	frame := []byte{0x06} // CRYPTO
+	frame = appendVarint(frame, 0)
+	frame = appendVarint(frame, uint64(len(hs)))
+	frame = append(frame, hs...)
+
+	keys, err := deriveInitial(quicVersion1, keyDCID)
+	if err != nil {
+		t.Fatalf("ключи: %v", err)
+	}
+
+	const pn = 1
+	pkt := []byte{0xc0, 0x00, 0x00, 0x00, 0x01} // long header, Initial, pn len 1
+	pkt = append(pkt, byte(len(headerDCID)))
+	pkt = append(pkt, headerDCID...)
+	pkt = append(pkt, 0x00) // scidLen
+	pkt = append(pkt, 0x00) // tokenLen
+	pkt = appendVarint(pkt, uint64(1+len(frame)+16))
+	pnOffset := len(pkt)
+	pkt = append(pkt, pn)
+
+	var nonce [12]byte
+	copy(nonce[:], keys.iv[:])
+	nonce[len(nonce)-1] ^= pn
+	pkt = append(pkt, keys.aead.Seal(nil, nonce[:], frame, pkt)...)
+
+	var mask [16]byte
+	keys.hp.Encrypt(mask[:], pkt[pnOffset+4:pnOffset+20])
+	pkt[0] ^= mask[0] & 0x0f
+	pkt[pnOffset] ^= mask[1]
+	return pkt
+}
+
+// Второй Initial клиента приходит с DCID сервера: ключи для него выводятся из
+// DCID первого пакета, иначе расшифровка падает и отпечатка нет.
+func TestSecondInitialUsesFirstDCID(t *testing.T) {
+	hello := buildHello()
+	firstDCID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	serverDCID := []byte{9, 9, 9, 9}
+	pkt := buildClientInitial(t, serverDCID, firstDCID, hello)
+
+	if _, _, err := parseInitialWithKey(pkt, nil, nil); err == nil {
+		t.Fatal("пакет с серверным DCID расшифровался без ключа первого Initial")
+	}
+
+	dcid, segs, err := parseInitialWithKey(pkt, nil, firstDCID)
+	if err != nil {
+		t.Fatalf("ключи первого Initial: %v", err)
+	}
+	if string(dcid) != string(serverDCID) {
+		t.Fatalf("DCID = %x", dcid)
+	}
+	rec, err := AssembleHello(segs)
+	if err != nil {
+		t.Fatalf("сборка: %v", err)
+	}
+	if string(rec) != string(hello) {
+		t.Fatal("ClientHello собран с потерями")
+	}
+}

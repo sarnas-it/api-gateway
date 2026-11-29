@@ -34,11 +34,12 @@ const (
 )
 
 type quicFP struct {
-	mu   sync.Mutex
-	segs []cryptoSegment // накопленные куски ClientHello: он может прийти в двух пакетах
-	ja4  string
-	ja3  string
-	at   time.Time
+	mu      sync.Mutex
+	segs    []cryptoSegment // накопленные куски ClientHello: он может прийти в двух пакетах
+	ja4     string
+	ja3     string
+	keyDCID []byte // DCID первого Initial: по нему выводятся ключи всех пакетов
+	at      time.Time
 }
 
 // NewQUICRegistry создаёт реестр с жёстким пределом записей и TTL.
@@ -51,15 +52,10 @@ func NewQUICRegistry() *QUICRegistry {
 func (r *QUICRegistry) Add(addr string, segs []cryptoSegment) bool {
 	now := time.Now()
 	r.sweep(now)
-	v, loaded := r.m.LoadOrStore(addr, &quicFP{at: now})
-	if !loaded {
-		if r.n.Add(1) > int64(r.max) {
-			r.n.Add(-1)
-			r.m.Delete(addr)
-			return false
-		}
+	f, ok := r.entry(addr, now)
+	if !ok {
+		return false
 	}
-	f := v.(*quicFP)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.segs = mergeSegments(f.segs, segs)
@@ -75,6 +71,53 @@ func (r *QUICRegistry) Add(addr string, segs []cryptoSegment) bool {
 	f.ja4 = h.JA4QUIC()
 	f.ja3 = sumMD5(h.String())
 	return true
+}
+
+// entry возвращает запись адреса, создавая её в пределах лимита.
+func (r *QUICRegistry) entry(addr string, now time.Time) (*quicFP, bool) {
+	v, loaded := r.m.LoadOrStore(addr, &quicFP{at: now})
+	if !loaded {
+		if r.n.Add(1) > int64(r.max) {
+			r.n.Add(-1)
+			r.m.Delete(addr)
+			return nil, false
+		}
+	}
+	return v.(*quicFP), true
+}
+
+// RememberDCID запоминает DCID первого Initial клиента: по нему выводятся
+// ключи последующих пакетов, у которых DCID уже серверный (RFC 9001 §5.2).
+func (r *QUICRegistry) RememberDCID(addr string, dcid []byte) {
+	if len(dcid) == 0 {
+		return
+	}
+	now := time.Now()
+	r.sweep(now)
+	f, ok := r.entry(addr, now)
+	if !ok {
+		return
+	}
+	f.mu.Lock()
+	if f.keyDCID == nil {
+		f.keyDCID = append([]byte(nil), dcid...)
+	}
+	f.mu.Unlock()
+}
+
+// KeyDCID отдаёт DCID первого Initial клиента, если он запомнен и не протух.
+func (r *QUICRegistry) KeyDCID(addr string) []byte {
+	v, ok := r.m.Load(addr)
+	if !ok {
+		return nil
+	}
+	f := v.(*quicFP)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if time.Since(f.at) > r.ttl {
+		return nil
+	}
+	return f.keyDCID
 }
 
 // sweep убирает записи старше TTL, не чаще раза в TTL.
@@ -136,15 +179,10 @@ func mergeSegments(dst, add []cryptoSegment) []cryptoSegment {
 // Set записывает отпечаток.
 func (r *QUICRegistry) Set(addr, ja4, ja3 string) {
 	now := time.Now()
-	v, loaded := r.m.LoadOrStore(addr, &quicFP{at: now})
-	if !loaded {
-		if r.n.Add(1) > int64(r.max) {
-			r.n.Add(-1)
-			r.m.Delete(addr)
-			return
-		}
+	f, ok := r.entry(addr, now)
+	if !ok {
+		return
 	}
-	f := v.(*quicFP)
 	f.mu.Lock()
 	f.segs = nil
 	f.ja4, f.ja3, f.at = ja4, ja3, now
@@ -179,7 +217,7 @@ type QUICListener struct {
 	batch    *ipv4.PacketConn
 	onReject func(error)
 	// parseInitial вынесен полем, чтобы тесты могли подменить разбор.
-	parseInitial func([]byte) ([]byte, []cryptoSegment, error)
+	parseInitial func([]byte, []byte) ([]byte, []cryptoSegment, error)
 }
 
 // NewQUICListener оборачивает PacketConn. onReject может быть nil.
@@ -199,8 +237,8 @@ func NewQUICListener(conn net.PacketConn, reg *QUICRegistry, onReject func(error
 	}); ok {
 		l.batch = ipv4.NewPacketConn(c)
 	}
-	l.parseInitial = func(pkt []byte) ([]byte, []cryptoSegment, error) {
-		return ParseInitialCached(pkt, l.cache)
+	l.parseInitial = func(pkt, keyDCID []byte) ([]byte, []cryptoSegment, error) {
+		return parseInitialWithKey(pkt, l.cache, keyDCID)
 	}
 	return l
 }
@@ -304,12 +342,17 @@ func (l *QUICListener) observe(p []byte, addr net.Addr) {
 	if !isInitialPacket(p, binary.BigEndian.Uint32(p[1:5])) {
 		return
 	}
-	_, segs, err := l.parseInitial(p)
+	addrStr := addr.String()
+	keyDCID := l.reg.KeyDCID(addrStr)
+	dcid, segs, err := l.parseInitial(p, keyDCID)
+	if len(keyDCID) == 0 && len(dcid) > 0 {
+		l.reg.RememberDCID(addrStr, dcid)
+	}
 	if err != nil {
 		l.onReject(err)
 		return
 	}
 	// ClientHello может занимать несколько пакетов: складываем куски и
 	// пытаемся собрать на каждом. Готовый отпечаток заберёт ConnContext.
-	l.reg.Add(addr.String(), segs)
+	l.reg.Add(addrStr, segs)
 }
