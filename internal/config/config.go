@@ -39,6 +39,13 @@ type Config struct {
 	Plugins map[string]map[string]string `yaml:"plugins"`
 }
 
+// DevWithoutCORS сообщает, что env: dev больше не включает мягкий CORS,
+// а секция headers.cors не задана. Используется для предупреждений при
+// старте и в -check.
+func (c *Config) DevWithoutCORS() bool {
+	return c.Env == "dev" && (c.Headers.CORS == nil || !c.Headers.CORS.Enabled)
+}
+
 // HTTP3Config — HTTP/3 (QUIC) поверх того же TLS-конфига.
 type HTTP3Config struct {
 	Enabled bool `yaml:"enabled"`
@@ -380,6 +387,7 @@ type RoutingRule struct {
 	Auth       *AuthRule      `yaml:"auth,omitempty"`       // per-route auth конфиг
 	RateLimit  *RateLimitRule `yaml:"rate_limit,omitempty"` // per-route rate limit
 	SignV3     *SignV3Config  `yaml:"sign_v3,omitempty"`    // per-route HMAC v3 подпись запроса
+	SignV2     bool           `yaml:"sign_v2,omitempty"`    // per-route HMAC v2 подпись (мониторинг); секрет — permissions.api_key
 
 	// MaxRequestBodySize — лимит тела запроса для маршрута (байты).
 	// nil — общий server.max_request_body_size, 0 — без лимита.
@@ -543,14 +551,17 @@ type IdentityConfig struct {
 	Providers  []IdentityProviderConfig `yaml:"providers"`
 }
 
-// IdentityUserLookupConfig — резолв email → наш пользователь через passport
+// IdentityUserLookupConfig — резолв (auth_provider, sub) → наш пользователь через passport
 type IdentityUserLookupConfig struct {
 	ServiceURL string        `yaml:"service_url"`
 	HMACSecret string        `yaml:"hmac_secret"`
 	CacheTTL   time.Duration `yaml:"cache_ttl"`
 }
 
-// IdentityProviderConfig — один доверенный внешний JWT-провайдер
+// IdentityProviderConfig — один доверенный внешний JWT-провайдер.
+//
+// SubjectProvider обязателен для enabled-провайдера: пользователь резолвится
+// только по (subject_provider, sub), резолва по email-claim нет.
 type IdentityProviderConfig struct {
 	Name            string `yaml:"name"`
 	Enabled         bool   `yaml:"enabled"`
@@ -562,7 +573,6 @@ type IdentityProviderConfig struct {
 	ValidateExp     bool   `yaml:"validate_exp"`
 	ValidateIss     bool   `yaml:"validate_iss"`
 	ExpectedIss     string `yaml:"expected_iss"`
-	EmailClaim      string `yaml:"email_claim"`
 	SubjectClaim    string `yaml:"subject_claim"`
 	SubjectProvider string `yaml:"subject_provider"`
 }
@@ -927,9 +937,6 @@ func (c *Config) setDefaults() {
 		if c.Identity.Providers[i].Algorithm == "" {
 			c.Identity.Providers[i].Algorithm = "HS256"
 		}
-		if c.Identity.Providers[i].EmailClaim == "" {
-			c.Identity.Providers[i].EmailClaim = "email"
-		}
 		if c.Identity.Providers[i].SubjectClaim == "" {
 			c.Identity.Providers[i].SubjectClaim = "sub"
 		}
@@ -1109,9 +1116,18 @@ func (c *Config) validate() error {
 	}
 
 	// Проверяем правила маршрутизации
+	// authRequired — нужен ли JWT хотя бы на одном маршруте: глобально или
+	// per-route (required/roles/roles_all). От этого зависит проверка exp.
+	authRequired := c.JWT.Required
 	poolPolicy := make(map[string]RoutingRule)
 	for i := range c.Routing.Rules {
 		rule := &c.Routing.Rules[i]
+		if rule.Auth.EffectiveRequired(c.JWT.Required) {
+			authRequired = true
+		}
+		if rule.SignV2 && (rule.SignV3 != nil || c.Permissions.APIKey == "") {
+			return fmt.Errorf("routing sign_v2 requires permissions.api_key and cannot coexist with sign_v3")
+		}
 		if rule.PathRegex != "" {
 			if rule.PathPrefix != "" {
 				return fmt.Errorf("routing rule path_prefix and path_regex are mutually exclusive")
@@ -1244,8 +1260,12 @@ func (c *Config) validate() error {
 		return fmt.Errorf("tls.worker_port requires tls.enabled: true")
 	}
 
-	// Проверяем JWT конфигурацию
-	if c.JWT.Required {
+	// Проверяем JWT конфигурацию.
+	// Если токен требуется хотя бы на одном маршруте, срок действия проверяется
+	// всегда: иначе просроченный токен проходил бы на per-route авторизацию.
+	// validate_exp: false остаётся отладочным флагом только для конфигураций без
+	// обязательной аутентификации.
+	if authRequired {
 		c.JWT.ValidateExp = true
 	}
 
@@ -1308,6 +1328,13 @@ func (c *Config) validate() error {
 			names[p.Name] = true
 			if len(p.Algorithm) < 2 {
 				return fmt.Errorf("identity provider %s: invalid algorithm %q", p.Name, p.Algorithm)
+			}
+			// Enabled-провайдер обязан объявить namespace субъекта: резолв идёт
+			// только по (subject_provider, sub), email-фолбэка нет. Без него
+			// провайдер не смог бы никого резолвить и молча отдавал бы 401
+			// всему своему трафику.
+			if p.Enabled && strings.TrimSpace(p.SubjectProvider) == "" {
+				return fmt.Errorf("identity provider %s: subject_provider is required for enabled providers", p.Name)
 			}
 			algPrefix := strings.ToUpper(p.Algorithm[:2])
 			// jwks_url — только для асимметричных RS*/ES*: по JWK-набору

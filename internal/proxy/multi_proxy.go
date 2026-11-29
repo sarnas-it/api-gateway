@@ -102,6 +102,9 @@ func (rc *RouteConfig) pickTarget(cbEnabled bool, hashKey ...string) *TargetProx
 		chosen := healthy[len(healthy)-1].target
 		switch policy {
 		case "random":
+			// #nosec G404 -- выбор таргета балансировщиком не требует криптостойкости:
+			// предсказуемость здесь не даёт атакующему ничего, а crypto/rand на
+			// горячем пути дороже.
 			chosen = healthy[rand.IntN(len(healthy))].target
 		case "least_conn":
 			best := healthy[0].target
@@ -273,6 +276,9 @@ func NewMultiProxy(cfg *config.Config, logger *zap.Logger) (*MultiProxy, error) 
 		trustedProxies: trustedProxies,
 	}
 	mp.config.Store(cfg)
+	if cfg.DevWithoutCORS() {
+		logger.Warn("CORS выключен: env: dev больше не включает мягкий CORS; задайте headers.cors.enabled: true и allowed_origins")
+	}
 	mp.initGlobalLimiter(cfg)
 	mp.tracerProvider, _ = NewTracerProvider("api-gateway", logger)
 
@@ -400,21 +406,6 @@ func (mp *MultiProxy) setCORSHeaders(header http.Header, r *http.Request) {
 		} else {
 			header.Set("Access-Control-Max-Age", corsHeaders["Access-Control-Max-Age"])
 		}
-		header.Add("Vary", "Origin")
-		return
-	}
-
-	if cfg.Env == "dev" {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			origin = "*"
-		}
-		header.Set("Access-Control-Allow-Origin", origin)
-		header.Set("Access-Control-Allow-Methods", corsHeaders["Access-Control-Allow-Methods"])
-		header.Set("Access-Control-Allow-Headers", corsHeaders["Access-Control-Allow-Headers"])
-		header.Set("Access-Control-Expose-Headers", corsHeaders["Access-Control-Expose-Headers"])
-		header.Set("Access-Control-Allow-Credentials", corsHeaders["Access-Control-Allow-Credentials"])
-		header.Set("Access-Control-Max-Age", corsHeaders["Access-Control-Max-Age"])
 		header.Add("Vary", "Origin")
 	}
 }
@@ -643,6 +634,11 @@ func (mp *MultiProxy) newReverseProxy(target *TargetProxy) *httputil.ReverseProx
 
 // modifyRequest модифицирует запрос перед отправкой
 func (mp *MultiProxy) modifyRequest(r *http.Request, targetCfg *config.TargetConfig, rule *config.RoutingRule) error {
+	// Forwarding-заголовки — до всех early-return: клиент не должен
+	// протащить свой X-Forwarded-Host/Proto даже на маршруте с
+	// необязательной аутентификацией.
+	mp.applyForwardedHeaders(r)
+
 	// Identity-заголовки выставляет только gateway: клиент не должен иметь
 	// возможности их подделать. Вычищаем входящие identity-заголовки (как
 	// жёстко заданные X-User-*/signing, так и настроенные под произвольные
@@ -738,26 +734,21 @@ func (mp *MultiProxy) modifyRequest(r *http.Request, targetCfg *config.TargetCon
 		r.Header.Del("Authorization")
 	}
 
-	if clientIP := r.Header.Get("X-Forwarded-For"); clientIP == "" {
-		r.Header.Set("X-Forwarded-For", r.RemoteAddr)
-	}
-
 	return nil
 }
 
 // finishRequestHeaders — общий хвост modifyRequest для путей, которые
-// аутентифицируют запрос сами (auth-коннектор): add_headers, strip_token, XFF.
+// аутентифицируют запрос сами (auth-коннектор): add_headers, strip_token,
+// forwarding-заголовки.
 func (mp *MultiProxy) finishRequestHeaders(r *http.Request, stripToken bool) error {
+	mp.applyForwardedHeaders(r)
+
 	for header, value := range mp.config.Load().Headers.AddHeaders {
 		r.Header.Set(header, value)
 	}
 
 	if stripToken {
 		r.Header.Del("Authorization")
-	}
-
-	if clientIP := r.Header.Get("X-Forwarded-For"); clientIP == "" {
-		r.Header.Set("X-Forwarded-For", r.RemoteAddr)
 	}
 
 	return nil
@@ -862,9 +853,20 @@ func (mp *MultiProxy) applySignV3(r *http.Request, claims jwt.MapClaims, rule *c
 	mp.applySignV3ForUser(r, fmt.Sprintf("%v", userIDVal), rule)
 }
 
-// applySignV3ForUser — та же v3-подпись, но с уже известным user id. Нужна
-// внешней идентичности: id резолвится через passport-lookup, а не из claim.
+// applySignV3ForUser — подпись с уже известным user id. Нужна внешней
+// идентичности: id резолвится через passport-lookup, а не из claim.
+// При rule.SignV2 ставит HMAC v2 подпись (userID\nMETHOD\npath\ntimestamp,
+// секрет — permissions.api_key), иначе — per-route HMAC v3.
 func (mp *MultiProxy) applySignV3ForUser(r *http.Request, userIDStr string, rule *config.RoutingRule) {
+	if rule != nil && rule.SignV2 {
+		stamp := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+		mac := hmac.New(sha256.New, []byte(mp.config.Load().Permissions.APIKey))
+		mac.Write([]byte(userIDStr + "\n" + strings.ToUpper(r.Method) + "\n" + r.URL.Path + "\n" + stamp))
+		r.Header.Set("X-User-ID", userIDStr)
+		r.Header.Set("X-User-Signature", hex.EncodeToString(mac.Sum(nil)))
+		r.Header.Set("X-User-Timestamp", stamp)
+		return
+	}
 	if rule == nil || rule.SignV3 == nil || rule.SignV3.ServiceID == "" || rule.SignV3.Secret == "" {
 		return
 	}

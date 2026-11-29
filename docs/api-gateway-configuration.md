@@ -60,7 +60,7 @@ permissions:
 
 | Поле | Тип | По умолчанию | Смысл и значения | Пример |
 |---|---|---|---|---|
-| `env` | string | `""` | `dev` включает мягкий CORS (reflect origin + credentials) и dev-логи. Любое другое значение — обычный режим | `prod` |
+| `env` | string | `""` | `dev` включает dev-логи. CORS задаётся только секцией `headers.cors` (в `dev` мягкий режим больше не включается) | `prod` |
 | `health_check` | bool | `false` | Включает фоновые health-проверки таргетов, у которых задан `health_check` | `true` |
 | `circuit_breaker` | bool | `false` | Включает circuit breaker на ошибках транспорта | `true` |
 | `metrics_enabled` | bool | `false` | Собирает метрики и открывает `/metrics` (expvar) и `/metrics/prometheus` | `true` |
@@ -69,7 +69,7 @@ permissions:
 
 Метрики выключены по умолчанию, потому что их сбор добавляет работу на каждый запрос. Включайте `metrics_enabled` осознанно; `metrics_allowed_ips` ограничивает доступ к обоим эндпоинтам, если они смотрят наружу.
 
-`/metrics` остаётся в формате `expvar` для дашборда и `monitoring-glue`. `/metrics/prometheus` отдаёт Prometheus-формат с гистограммой `gateway_request_duration_seconds` (лейблы `method`, `route`, `status`), счётчиком `gateway_requests_total`, gauge `gateway_active_requests`/`gateway_target_up` и счётчиком `gateway_rate_limit_denials_total`. Лейбл `route` укрупнён (`/api/blog/posts` → `/api/blog`), чтобы не раздувать кардинальность.
+`/metrics` остаётся в формате `expvar` для дашборда и `monitoring-glue`. `/metrics/prometheus` отдаёт Prometheus-формат с гистограммой `gateway_request_duration_seconds` (лейблы `method`, `route`, `status`), счётчиком `gateway_requests_total`, gauge `gateway_active_requests`/`gateway_target_up` и счётчиком `gateway_rate_limit_denials_total`. Лейбл `route` — это `target_name` маршрута из конфига, который обслужил запрос (`unmatched` — если маршрута нет), а не путь из URL: набор маршрутов конечен, а пути ботов — нет. В `/metrics` (expvar) ключи `gateway_requests_total`/`gateway_request_duration_ms` собраны по тем же `route`, `method` и `status`, поэтому кардинальность карт ограничена маршрутами.
 
 ## server
 
@@ -86,6 +86,8 @@ HTTP-сервер.
 | `h2c` | bool | `false` | Cleartext HTTP/2 на обычном HTTP-листенере (для gRPC-клиентов без TLS) | `true` |
 
 **`trusted_proxies` и клиентский IP.** Если список пуст, клиентский IP берётся из `RemoteAddr`, а `X-Forwarded-For` игнорируется — иначе любой клиент подделает IP и обойдёт rate limit или allowlist `/metrics`. Если запрос пришёл от доверенного прокси, цепочка XFF читается справа налево до первого недоверенного адреса. За Cloudflare перечислите его диапазоны, иначе все клиенты будут выглядеть как один IP.
+
+**Forwarding-заголовки в бэкенд.** Тот же список определяет, что уходит дальше: `X-Forwarded-For` передаётся как есть только когда непосредственный пир входит в `trusted_proxies` (шлюз дописывает его IP в конец цепочки), иначе клиентская цепочка удаляется и бэкенд видит только IP пира — без порта. `X-Forwarded-Host` всегда равен публичному `Host` запроса, `X-Forwarded-Proto` — фактической схеме соединения с шлюзом (`https` при TLS); клиентские значения этих заголовков не проходят.
 
 **Семантика `max_request_body_size`.** Различаются «ключ не задан» и «явный ноль»: не задан — 10 MiB, `0` — без ограничения, положительное число — точный лимит. Тот же лимит применяется к чтению тела для аудита, чтобы вебхуки не вычитывали тело неограниченно.
 
@@ -259,7 +261,7 @@ targets:
 | `secret_key` | string | `""` | Симметричный ключ для HMAC | `"${JWT_SECRET}"` |
 | `public_key_file` | string | `""` | PEM-файл публичного ключа для RSA/ECDSA/Ed25519 | `/etc/proxy/public.pem` |
 | `algorithm` | string | `HS256` | `HS256/384/512`, `RS256/384/512`, `ES256/384/512`, `EdDSA`/`ED25519` | `RS256` |
-| `validate_exp` | bool | `false` | Проверять срок действия; принудительно `true`, если `required: true` | `true` |
+| `validate_exp` | bool | `false` | Проверять срок действия. Принудительно `true`, если токен требуется глобально (`required: true`) или хотя бы на одном маршруте (`routing.rules[].auth` с `required: true`, `roles` или `roles_all`). При включённой проверке claim `exp` обязателен: токен без срока отклоняется | `true` |
 | `validate_iss` | bool | `false` | Проверять issuer | `false` |
 | `expected_iss` | string | `""` | Ожидаемый issuer | `"https://auth.example"` |
 | `validate_aud` | bool | `false` | Проверять audience | `false` |
@@ -328,7 +330,7 @@ headers:
     max_age: 86400
 ```
 
-Правила CORS: при точном совпадении origin он отражается и выставляется `Access-Control-Allow-Credentials`; при `*` возвращается `*` без credentials; не попавший в allowlist origin CORS-заголовков не получает. Любой `OPTIONS` обрабатывается как preflight и возвращает 200. В `env: "dev"` при отсутствии секции `cors` включается мягкий режим с отражением origin.
+Правила CORS: при точном совпадении origin он отражается и выставляется `Access-Control-Allow-Credentials`; при `*` возвращается `*` без credentials; не попавший в allowlist origin CORS-заголовков не получает. Любой `OPTIONS` обрабатывается как preflight и возвращает 200. CORS-заголовки выставляются только при явно включённой секции `cors` (`enabled: true` + `allowed_origins`); `env: "dev"` сам по себе мягкий режим больше не включает.
 
 `sign_header` вычисляется только если заданы и `sign_header`, и `permissions.api_key`, и в токене есть claim `id`.
 
@@ -355,6 +357,8 @@ headers:
 | `retries` | int | `0` | Повторы при транспортной ошибке для GET/HEAD/OPTIONS/TRACE, 0..5 | `1` |
 | `auth` | object | нет | Аутентификация маршрута | см. ниже |
 | `rate_limit` | object | нет | Лимит маршрута | см. ниже |
+| `sign_v3` | object | нет | Per-route HMAC v3 подпись запроса (`X-Service-ID`/`X-Key-ID`/`X-User-Timestamp`/`X-User-Signature`) для бэкендов на go-hmac-auth | см. ниже |
+| `sign_v2` | bool | `false` | Per-route HMAC v2 подпись (мониторинг); секрет — `permissions.api_key`, несовместима с `sign_v3` | `true` |
 | `max_request_body_size` | int | лимит сервера | Лимит тела запроса для маршрута, байты; `0` — без лимита | `536870912` |
 | `read_timeout` | duration | `server.read_timeout` | Дедлайн чтения запроса для маршрута (`http.ResponseController`) | `15m` |
 | `write_timeout` | duration | `server.write_timeout` | Дедлайн записи ответа для маршрута | `1h` |
@@ -365,6 +369,8 @@ headers:
 
 Правила, различающиеся матчерами, образуют разные пулы балансировки; в один пул попадают только правила с одинаковыми `(host, path_prefix, path_regex, methods, headers, query)`.
 
+**Проверка пути.** До матчинга шлюз раскрывает percent-encoding (в том числе вложенный) и отклоняет с `400` запросы, где после раскрытия есть traversal-сегмент `..` (`..%2f`, `..;/`, `%5c..` и т. п.) — бэкенд такой запрос не получает. Безопасные, но «грязные» пути (`//`, `/./`) нормализуются и проксируются очищенными; обычный путь уходит без изменений.
+
 `lb_policy` действует на пул правил с одинаковыми `(host, path_prefix, methods)`. `least_conn` учитывает активные запросы к таргету, `ip_hash` детерминированно выбирает по IP клиента. `retries` повторяет только методы без тела (GET/HEAD/OPTIONS/TRACE) при транспортной ошибке; 502/503/504 дополнительно считаются сбоем таргета для circuit breaker.
 
 `sticky` привязывает клиента к таргету через cookie `xg_target`: значение — имя таргета под HMAC-подписью процесса (имя не читается клиентом, подделать нельзя). Cookie ставится на первом выборе и обновляется, только если привязка недействительна: таргет убран из пула, нездоров, подпись неверна. Ключ живёт в памяти: после рестарта шлюза клиенты один раз перепривязываются. Атрибуты: `Path=/`, `HttpOnly`, `SameSite=Lax`, `Secure` при TLS.
@@ -374,6 +380,8 @@ headers:
 `connector` — единственный аутентификатор маршрута: JWT для него не проверяется, credentials проверяет модуль (API-ключ, introspection и т.п.). Отсутствие identity или ошибка коннектора — 401, `required: false` этого не отключает. Identity раскладывается в заголовки тем же путём, что и JWT (`claim_mappings`, `headers.claim_to_header`, `permissions`, per-route `sign_v3`), роли проверяются так же. Имя коннектора должно быть вкомпилировано, иначе `--check` и старт завершаются ошибкой.
 
 `roles` и `roles_all` читают claim `roles` токена (строка или массив строк). Если заданы оба списка, роль должна пройти оба условия: `(любая из roles) И (все из roles_all)`. Если claim `roles` отсутствует или его тип не строка и не массив строк, маршрут с требованиями ролей отвечает 401.
+
+На маршрутах, где токен требуется (`auth.required: true`, непустые `roles`/`roles_all` или глобальный `jwt.required`), срок действия проверяется всегда, независимо от `jwt.validate_exp`; токен без claim `exp` отклоняется.
 
 ```yaml
 auth:
@@ -393,6 +401,8 @@ routing:
         connector: "apikey"     # модуль, собранный через xgate
         roles: ["admin"]
 ```
+
+`sign_v2: true` подписывает запрос по контракту мониторинга: `HMAC-SHA256(permissions.api_key, userID + "\n" + METHOD + "\n" + path + "\n" + timestamp)` в hex, заголовки `X-User-ID`/`X-User-Timestamp`/`X-User-Signature`. Метод приводится к верхнему регистру. Требует непустой `permissions.api_key` и несовместима с `sign_v3` — обе ошибки ловятся на `--check` и старте. Подпись считается по пути до `strip_path`, поэтому на sign_v2-маршруте префикс обрезать нельзя: бэкенд проверяет подпись по тому пути, который видит.
 
 `rate_limit`: `requests_per_second` (float, token bucket), `burst` (int). `global_limit` имеет те же поля, но применяется ко всем запросам процесса, а не на IP.
 

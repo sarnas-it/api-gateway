@@ -382,6 +382,40 @@ routing:
 	}
 }
 
+func TestRouting_SignV2Validation(t *testing.T) {
+	base := `
+targets:
+  - name: api
+    url: http://api:9001
+%s
+routing:
+  rules:
+    - path_prefix: "/"
+      target_name: api
+%s
+`
+	for _, tc := range []struct {
+		name        string
+		permissions string
+		sign        string
+	}{
+		{"no api key", "", "      sign_v2: true"},
+		{"coexists with sign_v3", "permissions:\n  api_key: k", "      sign_v2: true\n      sign_v3:\n        service_id: svc\n        secret: s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeTempConfig(t, fmt.Sprintf(base, tc.permissions, tc.sign))
+			if _, _, err := Load(path); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+
+	path := writeTempConfig(t, fmt.Sprintf(base, "permissions:\n  api_key: k", "      sign_v2: true"))
+	if _, _, err := Load(path); err != nil {
+		t.Fatalf("sign_v2 with api key must load: %v", err)
+	}
+}
+
 func TestPluginsConfig(t *testing.T) {
 	yaml := `
 targets:
@@ -1450,6 +1484,64 @@ routing:
 	}
 }
 
+// Маршрут с per-route авторизацией требует проверки срока действия токена,
+// иначе просроченный токен проходит на защищённый маршрут.
+func TestLoad_ValidateExpByRouteAuth(t *testing.T) {
+	const targets = `
+targets:
+  - name: "api"
+    url: "http://api:9001"
+routing:
+  rules:
+    - path_prefix: "/api"
+      target_name: "api"
+`
+	tests := []struct {
+		name string
+		auth string
+		want bool
+	}{
+		{
+			name: "per-route required",
+			auth: `      auth:
+        required: true
+`,
+			want: true,
+		},
+		{
+			name: "per-route roles",
+			auth: `      auth:
+        roles: ["admin"]
+`,
+			want: true,
+		},
+		{
+			name: "per-route roles_all",
+			auth: `      auth:
+        roles_all: ["mfa"]
+`,
+			want: true,
+		},
+		{
+			name: "no auth",
+			auth: "",
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, _, err := Load(writeTempConfig(t, targets+tt.auth))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.JWT.ValidateExp != tt.want {
+				t.Errorf("JWT.ValidateExp = %v, want %v", cfg.JWT.ValidateExp, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoad_PermissionsEndpointDefaults(t *testing.T) {
 	yaml := `
 targets:
@@ -1734,6 +1826,7 @@ identity:
       enabled: true
       algorithm: "HS256"
       secret_key: "partner-secret"
+      subject_provider: "cml"
 `
 	path := writeTempConfig(t, yaml)
 	cfg, _, err := Load(path)
@@ -1746,8 +1839,11 @@ identity:
 	if cfg.Identity.UserLookup.CacheTTL != 300*time.Second {
 		t.Fatalf("expected default cache ttl 300s, got %v", cfg.Identity.UserLookup.CacheTTL)
 	}
-	if cfg.Identity.Providers[0].EmailClaim != "email" {
-		t.Fatalf("expected default email_claim email, got %q", cfg.Identity.Providers[0].EmailClaim)
+	if cfg.Identity.Providers[0].SubjectProvider != "cml" {
+		t.Fatalf("expected subject_provider cml, got %q", cfg.Identity.Providers[0].SubjectProvider)
+	}
+	if cfg.Identity.Providers[0].SubjectClaim != "sub" {
+		t.Fatalf("expected default subject_claim sub, got %q", cfg.Identity.Providers[0].SubjectClaim)
 	}
 	if cfg.Identity.Providers[0].SecretKey != "partner-secret" {
 		t.Fatalf("expected partner secret, got %q", cfg.Identity.Providers[0].SecretKey)
@@ -1782,9 +1878,11 @@ identity:
     - name: "dup"
       algorithm: "HS256"
       secret_key: "a"
+      subject_provider: "cml"
     - name: "dup"
       algorithm: "HS256"
       secret_key: "b"
+      subject_provider: "cml"
 `
 	path := writeTempConfig(t, yaml)
 	_, _, err := Load(path)
@@ -1810,6 +1908,7 @@ identity:
       enabled: true
       algorithm: "HS256"
       secret_key: "our-secret"
+      subject_provider: "cml"
 `
 	path := writeTempConfig(t, yaml)
 	_, _, err := Load(path)
@@ -1840,6 +1939,7 @@ identity:
       enabled: true
       algorithm: "HS256"
       secret_key: "php-secret"
+      subject_provider: "cml"
 `
 	path := writeTempConfig(t, yaml)
 	_, _, err := Load(path)
@@ -1870,10 +1970,65 @@ identity:
       enabled: true
       algorithm: "HS256"
       secret_key: "partner-secret"
+      subject_provider: "cml"
 `
 	path := writeTempConfig(t, yaml)
 	if _, _, err := Load(path); err != nil {
 		t.Fatalf("distinct secrets must be accepted, got: %v", err)
+	}
+}
+
+func TestLoad_IdentityProviderWithoutSubjectProviderRejected(t *testing.T) {
+	yaml := `
+targets:
+  - name: "api"
+    url: "http://api:9001"
+identity:
+  enabled: true
+  user_lookup:
+    service_url: "http://passport:8085"
+    hmac_secret: "internal-secret"
+  providers:
+    - name: "partner"
+      enabled: true
+      algorithm: "HS256"
+      secret_key: "partner-secret"
+`
+	path := writeTempConfig(t, yaml)
+	_, _, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for enabled provider without subject_provider")
+	}
+	if !strings.Contains(err.Error(), "partner") || !strings.Contains(err.Error(), "subject_provider") {
+		t.Fatalf("error must name the provider and subject_provider, got: %v", err)
+	}
+}
+
+// Disabled-провайдер остаётся заготовкой: subject_provider от него не требуется.
+func TestLoad_IdentityDisabledProviderWithoutSubjectProviderAllowed(t *testing.T) {
+	yaml := `
+targets:
+  - name: "api"
+    url: "http://api:9001"
+identity:
+  enabled: true
+  user_lookup:
+    service_url: "http://passport:8085"
+    hmac_secret: "internal-secret"
+  providers:
+    - name: "partner"
+      enabled: true
+      algorithm: "HS256"
+      secret_key: "partner-secret"
+      subject_provider: "cml"
+    - name: "draft"
+      enabled: false
+      algorithm: "HS256"
+      secret_key: "draft-secret"
+`
+	path := writeTempConfig(t, yaml)
+	if _, _, err := Load(path); err != nil {
+		t.Fatalf("disabled provider must not require subject_provider, got: %v", err)
 	}
 }
 
@@ -1892,7 +2047,7 @@ identity:
       enabled: true
       algorithm: "RS256"
       jwks_url: "https://cml/.well-known/jwks"
-      email_claim: "email"
+      subject_provider: "cml"
 `
 	path := writeTempConfig(t, yaml)
 	cfg, _, err := Load(path)
@@ -1919,6 +2074,7 @@ identity:
       enabled: true
       algorithm: "HS256"
       secret_key: "partner-secret"
+      subject_provider: "cml"
       jwks_url: "https://cml/.well-known/jwks"
 `
 	path := writeTempConfig(t, yaml)
@@ -1945,6 +2101,7 @@ identity:
     - name: "partner"
       enabled: true
       algorithm: "HS256"
+      subject_provider: "cml"
 `
 	path := writeTempConfig(t, yaml)
 	_, _, err := Load(path)

@@ -160,10 +160,14 @@ internal services.
 
 The `identity` section accepts **external** JWTs from partner providers (their
 own `secret_key`/`public_key_file`, or RSA/ECDSA via a remote `jwks_url`) and
-maps them onto internal users: resolve by `(subject_provider, sub)` with an
-email fallback through a cached passport user lookup (`identity.user_lookup`).
-The request then flows like any authenticated one — roles, headers,
-permissions.
+maps them onto internal users **only** by `(subject_provider, sub)` through a
+cached passport user lookup (`identity.user_lookup`). `subject_provider` is
+required for every enabled provider; `subject_claim` defaults to `sub`. There is
+no email resolution: the `email` claim is controlled by whoever signs the token,
+so trusting it would let them mint a token for any active user's address. A
+valid signature with a missing or unmapped subject, or with a disabled account,
+is denied (`401`) instead of trying another way in. The request then flows like
+any authenticated one — roles, headers, permissions.
 
 ## Routing: matchers, balancing, retries
 
@@ -199,8 +203,9 @@ Per-IP limiters are evicted after an hour idle.
 `headers.cors` is an origin allowlist: an exact origin is reflected and gets
 `Access-Control-Allow-Credentials`, `*` is returned without credentials, an
 origin outside the list gets no CORS headers. Any `OPTIONS` is treated as a
-preflight and answered `200`. With `application.env: dev` and no `cors`
-section, a lenient origin-reflecting mode is enabled.
+preflight and answered `200`. CORS headers are only emitted when `headers.cors`
+is explicitly enabled (`enabled: true` and `allowed_origins`);
+`application.env: dev` no longer enables a lenient mode by itself.
 
 ## Basic Auth
 
