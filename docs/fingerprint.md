@@ -36,6 +36,44 @@ docker build --build-arg WITH_FINGERPRINT=true -t api-gateway:fp .
 
 Без модуля шлюз не оборачивает слушатель: на горячем пути ноль работы.
 
+## Релизы: два варианта
+
+Отпечатки — compile-time модуль, поэтому из одного коммита получаются два
+релиза, и это разные артефакты:
+
+| Релиз | Сборка | Что внутри |
+|---|---|---|
+| `api-gateway` | `go build` / goreleaser без флага | ядро без обёрток слушателя; работы по отпечаткам на горячем пути нет |
+| `api-gateway-fp` | `WITH_FINGERPRINT=true` | ядро + модуль `fingerprint`: `X-JA4`, `X-JA3`, `X-FP-Source` |
+
+Правила:
+
+- оба релиза собираются из одного тега и одного коммита, версия и `GitSHA`
+  совпадают;
+- fp-артефакт помечается суффиксом `-fp` (`api-gateway-fp`, образ
+  `ghcr.io/sarnas-it/api-gateway:latest-fp`, архив `..._linux_amd64-fp`), чтобы
+  варианты нельзя было перепутать при выкатке;
+- **сейчас `release.yml` (goreleaser) и CI-сборка образа собирают только
+  стандартный релиз.** Второй релиз с флагом — отдельный прогон/джоба; до его
+  заведения fp-бинарник и образ собираются вручную:
+
+```bash
+go build -o bin/xgate ./cmd/xgate
+bin/xgate build --src . \
+  --with code.sarnas.ru/xgate-modules/fingerprint=./modules/fingerprint \
+  --ldflags "-w -s -X code.sarnas.ru/api-gateway/internal/proxy.GitSHA=$(git rev-parse HEAD)" \
+  --output bin/api-gateway-fp
+
+docker build --build-arg WITH_FINGERPRINT=true \
+  --build-arg GIT_SHA=$(git rev-parse HEAD) \
+  -t ghcr.io/sarnas-it/api-gateway:latest-fp .
+```
+
+Проверка fp-релиза: поднять образ и сделать запрос через шлюз — апстрим должен
+получить `X-JA4`, `X-JA3` и `X-FP-Source: gateway`. У стандартного релиза этих
+заголовков нет, и это нормальное поведение, а не сбой: апстрим обязан
+трактовать отсутствие как «отпечатка нет».
+
 ## Конфиг
 
 ```yaml
