@@ -90,6 +90,7 @@ service discovery по labels Docker/Podman.
 - **Матчеры маршрутов** — `path_regex` (RE2), совпадение по заголовкам и query-параметрам; комбинируются по И
 - **Политики балансировки и ретраи** — `round_robin`/`random`/`least_conn`/`ip_hash`/`sticky` (cookie `xg_target` с HMAC-подписью); ретраи идемпотентных методов на транспортных ошибках
 - **h2c/gRPC, HTTP/3 и gzip** — cleartext HTTP/2 к бэкендам (`protocol: h2c`), QUIC-листенер для клиентов, сжатие ответов
+- **Отпечатки TLS-клиента (JA3/JA4)** — модуль `fingerprint` считает отпечаток по ClientHello и передаёт апстриму `X-JA4`/`X-JA3`; работает для TCP и HTTP/3
 - **Федерация идентичности** — приём внешних JWT (HS*, RS/ES по удалённому `jwks_url`) с маппингом на внутреннего пользователя
 - **Метрики** — `/metrics` (expvar) и `/metrics/prometheus` с гистограммами, allowlist по IP и CIDR
 - **Admin API и mTLS** — loopback-статус с атомарным reload; отдельный mTLS-листенер для воркеров (`/api/v1/workers/*`)
@@ -421,11 +422,56 @@ permissions, подпись. Нет identity или ошибка коннект�
 | Статичные API-ключи | auth-коннектор | `modules/apikey` |
 | Файловый discovery | discovery | `modules/file` |
 | Шаблон middleware | HTTP middleware | `modules/example` |
+| Отпечаток TLS-клиента | обёртка слушателя + UDP | `modules/fingerprint` |
 
 Свой модуль: скопируйте `modules/example`, реализуйте нужный интерфейс,
 зарегистрируйте в `init()`. Подробно — [`docs/xgate.md`](docs/xgate.md),
 индекс модулей — [`docs/modules.md`](docs/modules.md), замысел экосистемы —
 [`docs/plugin-ecosystem.md`](docs/plugin-ecosystem.md).
+
+## Отпечатки TLS-клиента (JA3/JA4)
+
+Модуль [`fingerprint`](docs/fingerprint.md) считает отпечаток клиента по его
+ClientHello и передаёт апстриму в заголовках: `X-JA4` (основной) и `X-JA3`
+(md5, для старых фильтров), плюс `X-FP-Source: gateway`. Набор шифров,
+расширений и кривых клиент не подделывает — в отличие от `User-Agent` и
+`Sec-CH-UA`.
+
+- **TCP+TLS и HTTP/3.** Для TCP ClientHello разбирается лениво, при первом
+  чтении соединения, — цикл `Accept` не блокируется. Для HTTP/3 QUIC
+  Initial расшифровывается до `quic-go`: header protection снимается, ключи
+  Initial выводятся из DCID, CRYPTO-фреймы собираются (ClientHello может
+  прийти двумя пакетами), а сам пакет уходит дальше байт в байт.
+- **Заголовки клиента вырезаются всегда.** Иначе любой пришлёт свой `X-JA4` и
+  выдаст себя за браузер. Нет рукопожатия или отпечаток не собрался —
+  заголовков нет: апстрим должен видеть «отпечатка нет», а не робота.
+- **Стоимость — доли рукопожатия.** Отпечаток считается один раз на
+  соединение; на запрос приходится только запись двух значений в карту
+  заголовков: ~15 нс без отпечатка и ~140 нс с ним, без аллокаций.
+- **Решение принимает апстрим.** Список запрещённых отпечатков ведёт сервис:
+  шлюз сообщает факт, а не блокирует по нему.
+
+```bash
+go build -o bin/xgate ./cmd/xgate
+bin/xgate build --src . \
+  --with code.sarnas.ru/xgate-modules/fingerprint=./modules/fingerprint \
+  --output bin/api-gateway-fp
+```
+
+```yaml
+plugins:
+  fingerprint:
+    enabled: "true"        # false — слушатель не оборачивается
+    ja4_header: "X-JA4"    # имена заголовков можно переименовать под апстрим
+    ja3_header: "X-JA3"
+    source_header: "X-FP-Source"
+```
+
+Без модуля в бинарнике шлюз не оборачивает слушатель и не тратит на отпечатки
+ни байта. Формат JA4 — `t13d1516h2_<12 hex>_<12 hex>`: списки шифров и
+расширений сортируются, GREASE вырезается, учитываются ALPN и наличие SNI.
+Ограничения (миграция QUIC-соединения, 0-RTT и Retry, сверка с векторами
+FoxIO) — в [`docs/fingerprint.md`](docs/fingerprint.md).
 
 ## Протоколы и сжатие
 
