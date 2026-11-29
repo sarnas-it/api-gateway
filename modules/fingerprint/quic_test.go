@@ -18,8 +18,9 @@ func TestHTTP3FingerprintEndToEnd(t *testing.T) {
 	m := newModule()
 
 	var got string
+	gotCh := make(chan string, 1)
 	handler := m.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = r.Header.Get("X-JA4")
+		gotCh <- r.Header.Get("X-JA4")
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -49,6 +50,11 @@ func TestHTTP3FingerprintEndToEnd(t *testing.T) {
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("код = %d", resp.StatusCode)
+	}
+	select {
+	case got = <-gotCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("обработчик не получил запрос")
 	}
 	if got == "" {
 		t.Fatal("X-JA4 пуст: отпечаток QUIC не дошёл до обработчика")
