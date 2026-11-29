@@ -227,7 +227,7 @@ func (mp *MultiProxy) startTLS() error {
 		}
 		// Модули могут прочитать Initial-пакет до QUIC; если никто не просит,
 		// соединение уходит как есть.
-		var packetConn net.PacketConn = plugin.WrapPacketConn(conn)
+		packetConn := plugin.WrapPacketConn(conn)
 		h3Server.ConnContext = plugin.HTTP3ConnContext
 		mp.http3Server = h3Server
 		mp.http3Conn = conn

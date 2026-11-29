@@ -64,8 +64,8 @@ type peekConn struct {
 func (c *peekConn) ensure() {
 	c.once.Do(func() {
 		defer c.done.Store(true)
-		_ = c.Conn.SetReadDeadline(time.Now().Add(c.ttl))
-		defer func() { _ = c.Conn.SetReadDeadline(time.Time{}) }()
+		_ = c.SetReadDeadline(time.Now().Add(c.ttl))
+		defer func() { _ = c.SetReadDeadline(time.Time{}) }()
 
 		head := make([]byte, 5)
 		if _, err := io.ReadFull(c.Conn, head); err != nil {
