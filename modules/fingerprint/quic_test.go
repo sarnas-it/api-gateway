@@ -16,14 +16,28 @@ import (
 // TestHTTP3FingerprintEndToEnd — тот же путь на боевом клиенте: настоящий
 // QUIC Initial, полное рукопожатие, X-JA4 в обработчике.
 func TestHTTP3FingerprintEndToEnd(t *testing.T) {
-	got := http3Fingerprint(t, nil)
+	got := http3Fingerprint(t, nil, nil)
 	if !strings.HasPrefix(got, "q13") {
 		t.Fatalf("X-JA4 = %q, ожидался отпечаток QUIC", got)
 	}
 	t.Logf("JA4 по HTTP/3: %s", got)
 }
 
-func http3Fingerprint(t *testing.T, qcfg *quic.Config) string {
+// TestHTTP3FingerprintQUICv2 — тот же путь на QUIC v2: у Initial другой тип
+// пакета, а ключи выводятся по другой соли и меткам (RFC 9369). Конфиги
+// сервера и клиента разные: quic-go пишет в Config при старте, общий указатель
+// — гонка.
+func TestHTTP3FingerprintQUICv2(t *testing.T) {
+	serverCfg := &quic.Config{Versions: []quic.Version{quic.Version2}}
+	clientCfg := &quic.Config{Versions: []quic.Version{quic.Version2}}
+	got := http3Fingerprint(t, serverCfg, clientCfg)
+	if !strings.HasPrefix(got, "q13") {
+		t.Fatalf("X-JA4 = %q, ожидался отпечаток QUIC", got)
+	}
+	t.Logf("JA4 по HTTP/3 (QUIC v2): %s", got)
+}
+
+func http3Fingerprint(t *testing.T, serverCfg, clientCfg *quic.Config) string {
 	t.Helper()
 	cert := selfSigned(t)
 	m := newModule()
@@ -45,7 +59,7 @@ func http3Fingerprint(t *testing.T, qcfg *quic.Config) string {
 		TLSConfig:   &tls.Config{Certificates: []tls.Certificate{cert}},
 		Handler:     handler,
 		ConnContext: m.HTTP3ConnContext,
-		QUICConfig:  qcfg,
+		QUICConfig:  serverCfg,
 	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(m.WrapPacketConn(ln)) }()
@@ -53,7 +67,7 @@ func http3Fingerprint(t *testing.T, qcfg *quic.Config) string {
 
 	rt := &http3.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // тест
-		QUICConfig:      qcfg,
+		QUICConfig:      clientCfg,
 	}
 	defer func() { _ = rt.Close() }()
 	client := &http.Client{Transport: rt, Timeout: 5 * time.Second}
