@@ -19,9 +19,16 @@ type Hello struct {
 	Curves     []uint16
 	Formats    []uint8
 	ServerName string
+	// HasSNI — расширение server_name присутствовало, даже если имя не
+	// разобралось: JA4 смотрит на факт расширения, а не на строку.
+	HasSNI bool
 	// ALPN — протоколы приложения из расширения 16 (h2, http/1.1).
 	ALPN []string
-	// supportedVersion — версия из расширения 43: 0x0304 значит TLS 1.3.
+	// SigAlgs — алгоритмы подписи из расширения 13 в порядке появления:
+	// вторая половина JA4_c.
+	SigAlgs []uint16
+	// supportedVersion — максимальная не-GREASE версия из расширения 43:
+	// 0x0304 значит TLS 1.3.
 	supportedVersion uint16
 }
 
@@ -97,10 +104,18 @@ func ParseClientHello(b []byte) (Hello, error) {
 		h.Extensions = append(h.Extensions, typ)
 		switch typ {
 		case 0: // server_name
+			h.HasSNI = true
 			if len(data) >= 5 {
 				nameLen := int(binary.BigEndian.Uint16(data[3:5]))
 				if len(data) >= 5+nameLen {
 					h.ServerName = string(data[5 : 5+nameLen])
+				}
+			}
+		case 13: // signature_algorithms
+			if len(data) >= 2 {
+				n := int(binary.BigEndian.Uint16(data[0:2]))
+				for i := 2; i+1 < 2+n && i+1 < len(data); i += 2 {
+					h.SigAlgs = append(h.SigAlgs, binary.BigEndian.Uint16(data[i:i+2]))
 				}
 			}
 		case 10: // supported_groups
@@ -129,6 +144,11 @@ func ParseClientHello(b []byte) (Hello, error) {
 				n := int(data[0])
 				for i := 1; i+1 < 1+n && i+1 < len(data); i += 2 {
 					v := binary.BigEndian.Uint16(data[i : i+2])
+					// GREASE больше 0x0304 и иначе «побеждал» бы в максимуме:
+					// Chrome кладёт его первым в список версий.
+					if isGREASE(v) {
+						continue
+					}
 					if v > h.supportedVersion {
 						h.supportedVersion = v
 					}
