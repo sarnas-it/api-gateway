@@ -4,12 +4,15 @@ package tlsfp
 // уходит дальше без изменений.
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/ipv4"
 )
 
 // QUICRegistry хранит отпечатки по адресу клиента до первого запроса.
@@ -173,6 +176,7 @@ type QUICListener struct {
 	net.PacketConn
 	reg      *QUICRegistry
 	cache    *KeyCache
+	batch    *ipv4.PacketConn
 	onReject func(error)
 	// parseInitial вынесен полем, чтобы тесты могли подменить разбор.
 	parseInitial func([]byte) ([]byte, []cryptoSegment, error)
@@ -187,6 +191,14 @@ func NewQUICListener(conn net.PacketConn, reg *QUICRegistry, onReject func(error
 		onReject = func(error) {}
 	}
 	l := &QUICListener{PacketConn: conn, reg: reg, cache: NewKeyCache(), onReject: onReject}
+	// ipv4.NewPacketConn требует net.Conn; реальный UDP-сокет им является,
+	// тестовые заглушки — нет (им batch-путь и не нужен).
+	if c, ok := conn.(interface {
+		net.PacketConn
+		net.Conn
+	}); ok {
+		l.batch = ipv4.NewPacketConn(c)
+	}
 	l.parseInitial = func(pkt []byte) ([]byte, []cryptoSegment, error) {
 		return ParseInitialCached(pkt, l.cache)
 	}
@@ -251,6 +263,24 @@ func (l *QUICListener) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oobn in
 	return c.WriteMsgUDP(b, oob, addr)
 }
 
+// ReadBatch — batch-чтение для quic-go. Без него quic-go отказывается стартовать
+// на OOBCapablePacketConn: нужен ровно один из интерфейсов — net.Conn или
+// ReadBatch. Отпечаток снимается с каждого прочитанного пакета.
+func (l *QUICListener) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
+	if l.batch == nil {
+		return 0, errNotUDP
+	}
+	n, err := l.batch.ReadBatch(ms, flags)
+	for i := 0; i < n; i++ {
+		m := &ms[i]
+		if len(m.Buffers) == 0 || m.N <= 0 {
+			continue
+		}
+		l.observe(m.Buffers[0][:m.N], m.Addr)
+	}
+	return n, err
+}
+
 // Registry отдаёт реестр, чтобы обработчики искали отпечаток по адресу.
 func (l *QUICListener) Registry() *QUICRegistry { return l.reg }
 
@@ -266,12 +296,12 @@ func (l *QUICListener) ReadFrom(p []byte) (int, net.Addr, error) {
 
 // observe разбирает Initial-пакет и складывает CRYPTO-сегменты по адресу.
 func (l *QUICListener) observe(p []byte, addr net.Addr) {
-	if len(p) == 0 || addr == nil {
+	if len(p) < 5 || addr == nil {
 		return
 	}
-	// Короткий заголовок и мусор отсекаются по первому байту: Initial всегда
-	// длинный (0x80) и с типом 0.
-	if p[0]&0x80 == 0 || (p[0]>>4)&0x03 != 0 {
+	// Короткий заголовок — не Initial. У длинного тип Initial зависит от
+	// версии: в v1 это 0, в v2 — 1.
+	if !isInitialPacket(p, binary.BigEndian.Uint32(p[1:5])) {
 		return
 	}
 	_, segs, err := l.parseInitial(p)

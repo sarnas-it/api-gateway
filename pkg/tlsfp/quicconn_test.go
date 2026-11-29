@@ -5,6 +5,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"golang.org/x/net/ipv4"
 )
 
 // fakePacketConn отдаёт заранее заданные датаграммы.
@@ -74,5 +76,69 @@ func TestQUICRegistryLimitAndTTL(t *testing.T) {
 	reg.Add("d:4", []cryptoSegment{{offset: 0, data: []byte{1}}})
 	if _, _, ok := reg.Get("a:1"); ok {
 		t.Fatal("просроченная запись осталась в реестре")
+	}
+}
+
+// batchConn — требование quic-go к OOBCapablePacketConn: помимо SyscallConn
+// нужен либо net.Conn, либо ReadBatch, иначе HTTP/3 не стартует вовсе.
+type readBatcher interface {
+	ReadBatch([]ipv4.Message, int) (int, error)
+}
+
+var _ readBatcher = (*QUICListener)(nil)
+
+func TestIsInitialPacketVersioned(t *testing.T) {
+	v1Initial := []byte{0xc0, 0, 0, 0, 1}
+	v1Handshake := []byte{0xd0, 0, 0, 0, 1}
+	v2Initial := []byte{0x90, 0x6b, 0x33, 0x43, 0xcf}
+	v2Handshake := []byte{0x80, 0x6b, 0x33, 0x43, 0xcf}
+
+	if !isInitialPacket(v1Initial, quicVersion1) {
+		t.Fatal("v1 Initial не распознан")
+	}
+	if isInitialPacket(v1Handshake, quicVersion1) {
+		t.Fatal("v1 Handshake принят за Initial")
+	}
+	if !isInitialPacket(v2Initial, quicVersion2) {
+		t.Fatal("v2 Initial не распознан: тип в v2 — 1")
+	}
+	if isInitialPacket(v2Handshake, quicVersion2) {
+		t.Fatal("v2 Handshake принят за Initial")
+	}
+}
+
+// ReadBatch — путь, которым quic-go читает пакеты на OOBCapablePacketConn:
+// отпечаток должен сниматься и здесь, иначе на проде его не будет вовсе.
+func TestQUICListenerReadBatch(t *testing.T) {
+	pkt := mustHex(t, rfcClientInitial)
+	ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Skipf("UDP недоступен: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	_ = ln.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	reg := NewQUICRegistry()
+	wrapped := NewQUICListener(ln, reg, nil)
+
+	client, err := net.DialUDP("udp", nil, ln.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	if _, err := client.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs := []ipv4.Message{{Buffers: [][]byte{make([]byte, 1500)}}}
+	n, err := wrapped.ReadBatch(msgs, 0)
+	if err != nil {
+		t.Fatalf("ReadBatch: %v", err)
+	}
+	if n != 1 || string(msgs[0].Buffers[0][:msgs[0].N]) != string(pkt) {
+		t.Fatalf("прочитано %d пакетов, ожидался один без изменений", n)
+	}
+	if _, _, ok := reg.Get(msgs[0].Addr.String()); !ok {
+		t.Fatal("отпечаток не снят на batch-пути")
 	}
 }

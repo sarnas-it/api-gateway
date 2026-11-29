@@ -55,6 +55,19 @@ func initialLabel(version uint32, label string) string {
 	return "quic " + label
 }
 
+// isInitialPacket проверяет длинный заголовок и тип Initial с учётом версии:
+// в QUIC v1 Initial — тип 0, в v2 — тип 1 (RFC 9369 §3.2).
+func isInitialPacket(p []byte, version uint32) bool {
+	if len(p) < 5 || p[0]&0x80 == 0 {
+		return false
+	}
+	wantType := uint8(0)
+	if version == quicVersion2 {
+		wantType = 1
+	}
+	return (p[0]>>4)&0x03 == wantType
+}
+
 // ErrNotQUIC — пакет не похож на QUIC Initial.
 var ErrNotQUIC = errors.New("quic: не Initial-пакет")
 
@@ -221,11 +234,10 @@ func ParseInitialCached(pkt []byte, cache *KeyCache) (dcid []byte, segments []cr
 		return nil, nil, ErrNotQUIC
 	}
 	// Длинный заголовок: 1 байт флагов, 4 версии, DCID, SCID, токен, длина.
-	pktType := (pkt[0] >> 4) & 0x03
-	if pktType != 0 { // 0 — Initial
+	version := binary.BigEndian.Uint32(pkt[1:5])
+	if !isInitialPacket(pkt, version) {
 		return nil, nil, ErrNotQUIC
 	}
-	version := binary.BigEndian.Uint32(pkt[1:5])
 	off := 5
 	dcidLen := int(pkt[off])
 	off++
