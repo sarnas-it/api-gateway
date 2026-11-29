@@ -7,7 +7,6 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 // Fingerprinted — соединение, которое умеет отдать отпечаток.
@@ -24,7 +23,6 @@ type Fingerprinted interface {
 // первом Read, который делает уже TLS-сервер в отдельной горутине.
 type PeekListener struct {
 	net.Listener
-	readTTL  time.Duration
 	onReject func(error)
 }
 
@@ -33,7 +31,7 @@ func NewListener(l net.Listener, onReject func(error)) *PeekListener {
 	if onReject == nil {
 		onReject = func(error) {}
 	}
-	return &PeekListener{Listener: l, readTTL: 5 * time.Second, onReject: onReject}
+	return &PeekListener{Listener: l, onReject: onReject}
 }
 
 // Accept отдаёт соединение сразу, без чтения.
@@ -42,14 +40,13 @@ func (l *PeekListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &peekConn{Conn: c, ttl: l.readTTL, onReject: l.onReject}, nil
+	return &peekConn{Conn: c, onReject: l.onReject}, nil
 }
 
 // peekConn при первом Read забирает ClientHello целиком, считает отпечаток и
 // отдаёт байты дальше без потерь.
 type peekConn struct {
 	net.Conn
-	ttl      time.Duration
 	onReject func(error)
 
 	done     atomic.Bool
@@ -61,18 +58,21 @@ type peekConn struct {
 }
 
 // ensure разбирает ClientHello ровно один раз.
+//
+// Дедлайны соединения не трогаем: их выставляет http.Server (ReadTimeout), и
+// именно они защищают от slowloris. Своё чтение здесь — то же, что сделал бы
+// TLS-сервер, поэтому отдельный таймаут не нужен.
 func (c *peekConn) ensure() {
 	c.once.Do(func() {
 		defer c.done.Store(true)
-		_ = c.SetReadDeadline(time.Now().Add(c.ttl))
-		defer func() { _ = c.SetReadDeadline(time.Time{}) }()
 
-		head := make([]byte, 5)
-		if _, err := io.ReadFull(c.Conn, head); err != nil {
+		var head [5]byte
+		if _, err := io.ReadFull(c.Conn, head[:]); err != nil {
 			c.parseErr = err
 			c.onReject(err)
 			return
 		}
+		c.buf = append(c.buf, head[:]...)
 		recLen := int(binary.BigEndian.Uint16(head[3:5]))
 		// Запись больше 64 КБ не бывает: защищаемся от мусора в первых байтах.
 		if recLen <= 0 || recLen > 1<<16 {
@@ -80,15 +80,18 @@ func (c *peekConn) ensure() {
 			c.onReject(errBadRecord)
 			return
 		}
-		rest := make([]byte, recLen)
-		if _, err := io.ReadFull(c.Conn, rest); err != nil {
+		// Хвост читаем сразу в buf и при обрыве отдаём прочитанное TLS-серверу:
+		// иначе медленный клиент получал бы «not a TLS handshake» вместо
+		// собственного таймаута.
+		start := len(c.buf)
+		c.buf = append(c.buf, make([]byte, recLen)...)
+		n, err := io.ReadFull(c.Conn, c.buf[start:])
+		c.buf = c.buf[:start+n]
+		if err != nil {
 			c.parseErr = err
 			c.onReject(err)
 			return
 		}
-		c.buf = make([]byte, 0, 5+recLen)
-		c.buf = append(c.buf, head...)
-		c.buf = append(c.buf, rest...)
 
 		h, err := ParseClientHello(c.buf)
 		if err != nil {
