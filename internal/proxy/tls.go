@@ -231,7 +231,6 @@ func (mp *MultiProxy) startTLS() error {
 		h3Server.ConnContext = plugin.HTTP3ConnContext
 		mp.http3Server = h3Server
 		mp.http3Conn = conn
-		_ = packetConn
 		publicHandler = altSvcMiddleware(publicHandler, h3Server)
 		go func() {
 			if err := h3Server.Serve(packetConn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -264,7 +263,7 @@ func (mp *MultiProxy) startTLS() error {
 	if tlsCfg.WorkerPort > 0 {
 		workerServer = &http.Server{
 			Addr:         fmt.Sprintf(":%d", tlsCfg.WorkerPort),
-			Handler:      workerOnlyHandler(mp),
+			Handler:      mp.wrapMiddleware(workerOnlyHandler(mp)),
 			ReadTimeout:  mp.config.Load().Server.ReadTimeout,
 			WriteTimeout: mp.config.Load().Server.WriteTimeout,
 			IdleTimeout:  mp.config.Load().Server.IdleTimeout,
