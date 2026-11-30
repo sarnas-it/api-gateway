@@ -520,3 +520,40 @@ func TestStateWritesCoalesce(t *testing.T) {
 		t.Fatalf("записей = %d на 50 банов, ожидалась одна", got)
 	}
 }
+
+// Остановка шлюза сбрасывает баны на диск: иначе последние 300 мс банов
+// терялись бы при каждом штатном рестарте.
+func TestStopFlushesPendingBans(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bans.json")
+	m := newTestModule(t, map[string]string{"trap_paths": "/.env", "ban_seconds": "60", "state_file": path})
+	m.state.debounce = time.Hour // сам писатель не сработает
+
+	servePolicy(t, m, "GET", "/.env", "192.0.2.9:1111", "", "")
+	m.Stop()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("Stop не сбросил баны: %v", err)
+	}
+}
+
+// Ловушка с TLS-клиентом ставит два бана — IP и JA4, значит и два события.
+func TestTrapWithJA4EmitsTwoBans(t *testing.T) {
+	sink := &fakeSink{}
+	plugin.SetEventSink(sink)
+	defer plugin.SetEventSink(nil)
+
+	m := newTestModule(t, map[string]string{"trap_paths": "/.env", "ban_seconds": "60"})
+	const ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1"
+	servePolicy(t, m, "GET", "/.env", "192.0.2.9:1111", ja4, "")
+
+	events := sink.snapshot()
+	if len(events) != 2 {
+		t.Fatalf("событий = %d, ожидалось два (ip и ja4)", len(events))
+	}
+	kinds := map[any]bool{}
+	for _, e := range events {
+		kinds[e.fields["kind"]] = true
+	}
+	if !kinds["ip"] || !kinds["ja4"] {
+		t.Fatalf("виды событий: %+v", kinds)
+	}
+}

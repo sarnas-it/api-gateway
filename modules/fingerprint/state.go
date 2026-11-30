@@ -175,26 +175,34 @@ func (s *stateStore) flush(force bool) {
 	if err != nil {
 		stateErrors.Add(1)
 		s.dirty.Store(true)
+		s.touch()
 		return
 	}
 	dir := filepath.Dir(s.path)
+	_, statErr := os.Stat(dir)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		stateErrors.Add(1)
 		s.dirty.Store(true)
+		s.touch()
 		return
 	}
-	// MkdirAll не меняет права существующего каталога — фиксируем как у discovery.
-	_ = os.Chmod(dir, 0o750)
+	// Права фиксируем только на созданном нами каталоге: чужой общий каталог
+	// (/var/lib/api-gateway, /tmp) сужать нельзя.
+	if os.IsNotExist(statErr) {
+		_ = os.Chmod(dir, 0o750)
+	}
 	tmp := s.path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		stateErrors.Add(1)
 		s.dirty.Store(true)
+		s.touch()
 		return
 	}
 	_ = os.Chmod(tmp, 0o600)
 	if err := os.Rename(tmp, s.path); err != nil {
 		stateErrors.Add(1)
 		s.dirty.Store(true)
+		s.touch()
 		return
 	}
 	s.lastWrite = time.Now()

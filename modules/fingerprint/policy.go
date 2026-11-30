@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -292,40 +293,63 @@ const (
 	banKindJA4
 )
 
-// banList — баны с TTL. Протухшие записи убираются при чтении и при
-// переполнении карты.
-type banList struct {
+// banShards — карта банов разбита на шарды: снапшот для записи в файл
+// блокирует только один шард за раз, а не всю карту. При 10 000 банов пауза
+// на проверку бана не привязана к размеру карты.
+const banShards = 16
+
+type banShard struct {
 	mu    sync.Mutex
 	until map[banKey]time.Time
-	now   func() time.Time
-	max   int
+}
+
+// banList — баны с TTL, по шардам.
+type banList struct {
+	shards [banShards]banShard
+	now    func() time.Time
+	max    int
+	count  atomic.Int64
 }
 
 func newBanList(now func() time.Time) *banList {
-	return &banList{until: map[banKey]time.Time{}, now: now, max: policyMapMax}
+	b := &banList{now: now, max: policyMapMax}
+	for i := range b.shards {
+		b.shards[i].until = map[banKey]time.Time{}
+	}
+	return b
 }
 
-// ban ставит бан на d и сообщает, был ли ключ забанен раньше. d <= 0 — не банить.
-func (b *banList) ban(key banKey, d time.Duration) bool {
+func shardIndex(key banKey) int {
+	h := uint32(2166136261)
+	for i := 0; i < len(key.value); i++ {
+		h ^= uint32(key.value[i])
+		h *= 16777619
+	}
+	h ^= uint32(key.kind)
+	h *= 16777619
+	return int(h % banShards)
+}
+
+// ban ставит бан на d и сообщает его срок и был ли ключ активен раньше.
+func (b *banList) ban(key banKey, d time.Duration) (time.Time, bool) {
 	if key.value == "" || d <= 0 {
-		return false
+		return time.Time{}, false
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	sh := &b.shards[shardIndex(key)]
+	sh.mu.Lock()
 	now := b.now()
-	until, existed := b.until[key]
+	until, existed := sh.until[key]
 	wasActive := existed && now.Before(until)
-	if len(b.until) >= b.max {
-		b.sweepLocked()
+	newUntil := now.Add(d)
+	sh.until[key] = newUntil
+	if !existed {
+		b.count.Add(1)
 	}
-	if len(b.until) >= b.max {
-		for k := range b.until {
-			delete(b.until, k)
-			break
-		}
+	sh.mu.Unlock()
+	if b.count.Load() > int64(b.max) {
+		b.trim(now)
 	}
-	b.until[key] = now.Add(d)
-	return !wasActive
+	return newUntil, !wasActive
 }
 
 // banUntil восстанавливает бан из файла состояния.
@@ -333,60 +357,92 @@ func (b *banList) banUntil(key banKey, until time.Time) {
 	if key.value == "" {
 		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	sh := &b.shards[shardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 	if !until.After(b.now()) {
 		return
 	}
-	if len(b.until) >= b.max {
-		b.sweepLocked()
+	if _, ok := sh.until[key]; !ok {
+		if b.count.Load() >= int64(b.max) {
+			return
+		}
+		b.count.Add(1)
 	}
-	if len(b.until) >= b.max {
-		return
-	}
-	b.until[key] = until
+	sh.until[key] = until
 }
 
-// snapshot отдаёт активные баны и заодно убирает протухшие.
-func (b *banList) snapshot(now time.Time) []banRecord {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	out := make([]banRecord, 0, len(b.until))
-	for k, until := range b.until {
-		if !now.Before(until) {
-			delete(b.until, k)
-			continue
-		}
-		kind := "ip"
-		if k.kind == banKindJA4 {
-			kind = "ja4"
-		}
-		out = append(out, banRecord{Kind: kind, Value: k.value, Until: until.UTC()})
-	}
-	return out
-}
-
-// banned проверяет бан и заодно выкидывает протухшую запись.
+// banned проверяет бан и выкидывает протухшую запись.
 func (b *banList) banned(key banKey) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	until, ok := b.until[key]
+	sh := &b.shards[shardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	until, ok := sh.until[key]
 	if !ok {
 		return false
 	}
-	if b.now().After(until) {
-		delete(b.until, key)
+	if !b.now().Before(until) {
+		delete(sh.until, key)
+		b.count.Add(-1)
 		return false
 	}
 	return true
 }
 
-func (b *banList) sweepLocked() {
-	now := b.now()
-	for k, until := range b.until {
-		if now.After(until) {
-			delete(b.until, k)
+// snapshot собирает активные баны, убирая протухшие; блокирует шарды по одному.
+func (b *banList) snapshot(now time.Time) []banRecord {
+	out := make([]banRecord, 0, 64)
+	for i := range b.shards {
+		sh := &b.shards[i]
+		sh.mu.Lock()
+		for k, until := range sh.until {
+			if !now.Before(until) {
+				delete(sh.until, k)
+				b.count.Add(-1)
+				continue
+			}
+			kind := "ip"
+			if k.kind == banKindJA4 {
+				kind = "ja4"
+			}
+			out = append(out, banRecord{Kind: kind, Value: k.value, Until: until.UTC()})
 		}
+		sh.mu.Unlock()
+	}
+	return out
+}
+
+// trim чистит протухшие записи и, если их всё ещё больше предела, вытесняет
+// произвольные — по одному шарду за раз, без общей блокировки.
+func (b *banList) trim(now time.Time) {
+	for i := range b.shards {
+		sh := &b.shards[i]
+		sh.mu.Lock()
+		for k, until := range sh.until {
+			if !now.Before(until) {
+				delete(sh.until, k)
+				b.count.Add(-1)
+			}
+		}
+		sh.mu.Unlock()
+	}
+	if b.count.Load() <= int64(b.max) {
+		return
+	}
+	for i := range b.shards {
+		if b.count.Load() <= int64(b.max) {
+			return
+		}
+		sh := &b.shards[i]
+		sh.mu.Lock()
+		for k := range sh.until {
+			delete(sh.until, k)
+			b.count.Add(-1)
+			if b.count.Load() <= int64(b.max) {
+				break
+			}
+		}
+		sh.mu.Unlock()
 	}
 }
 

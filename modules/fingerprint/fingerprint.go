@@ -194,9 +194,17 @@ func (m *module) ConnContext(ctx context.Context, c net.Conn) context.Context {
 	return context.WithValue(ctx, ctxKey{}, &holder{f: f})
 }
 
+// Stop сбрасывает баны на диск и останавливает писателя. Вызывается ядром
+// перед выходом: иначе баны за последнее окно дебаунса терялись бы при
+// штатном рестарте.
+func (m *module) Stop() {
+	m.state.close()
+}
+
 // ban ставит бан и сообщает о нём один раз — в файл состояния и в хуки.
 func (m *module) ban(key banKey, kind, value, reason, ip, path string) {
-	if !m.bans.ban(key, m.policy.banFor) {
+	until, created := m.bans.ban(key, m.policy.banFor)
+	if !created {
 		return
 	}
 	m.state.touch()
@@ -206,7 +214,7 @@ func (m *module) ban(key banKey, kind, value, reason, ip, path string) {
 		"reason": reason,
 		"ip":     ip,
 		"path":   path,
-		"until":  time.Now().Add(m.policy.banFor).UTC(),
+		"until":  until,
 	})
 }
 
