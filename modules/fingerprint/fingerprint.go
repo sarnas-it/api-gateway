@@ -8,6 +8,7 @@ package fingerprint
 import (
 	"context"
 	"crypto/tls"
+	"expvar"
 	"net"
 	"net/http"
 	"sync"
@@ -23,6 +24,14 @@ type ctxKey struct{}
 
 // sourceGateway — значение заголовка источника: отпечаток посчитал шлюз.
 const sourceGateway = "gateway"
+
+// Метрики отказов: видны в /metrics (expvar) рядом с остальными счётчиками.
+var (
+	metricDenied     = expvar.NewInt("fingerprint_denied_total")
+	metricLimited    = expvar.NewInt("fingerprint_limited_total")
+	metricTrap       = expvar.NewInt("fingerprint_trap_total")
+	metricBannedHits = expvar.NewInt("fingerprint_banned_total")
+)
 
 // fpValues — готовые значения заголовков. READ ONLY: создаются один раз на
 // соединение и только читаются дальше, поэтому не пулятся — пул потребовал бы
@@ -205,10 +214,12 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 		if m.policy.active() && !m.policy.excluded(r.URL.Path) {
 			ip := remoteIP(r)
 			if m.bans.banned("ip:"+ip) || (ja4 != "" && m.bans.banned("ja4:"+ja4)) {
+				metricBannedHits.Add(1)
 				http.Error(w, "клиент заблокирован", http.StatusForbidden)
 				return
 			}
 			if m.policy.trapped(r.URL.Path) {
+				metricTrap.Add(1)
 				m.bans.ban("ip:"+ip, m.policy.banFor)
 				if ja4 != "" {
 					m.bans.ban("ja4:"+ja4, m.policy.banFor)
@@ -218,10 +229,12 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 				return
 			}
 			if m.policy.denied(ja4, ja3) {
+				metricDenied.Add(1)
 				http.Error(w, "отпечаток клиента запрещён", http.StatusForbidden)
 				return
 			}
 			if !m.limits.allow(ja4) {
+				metricLimited.Add(1)
 				w.Header().Set("Retry-After", "1")
 				http.Error(w, "слишком много запросов", http.StatusTooManyRequests)
 				return

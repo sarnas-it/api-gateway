@@ -2,6 +2,7 @@ package fingerprint
 
 import (
 	"context"
+	"expvar"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -230,5 +231,48 @@ func TestPolicyRateLimitSkippedWithoutFingerprint(t *testing.T) {
 		if code != http.StatusOK || !reached {
 			t.Fatalf("без отпечатка запрос %d: код = %d", i, code)
 		}
+	}
+}
+
+func metricValue(t *testing.T, name string) int64 {
+	t.Helper()
+	v, ok := expvar.Get(name).(*expvar.Int)
+	if !ok {
+		t.Fatalf("метрика %s не зарегистрирована", name)
+	}
+	return v.Value()
+}
+
+func TestPolicyMetricsIncrement(t *testing.T) {
+	m := newTestModule(t, map[string]string{
+		"deny_ja4":    "t13d1516h2_8daaf6152771_e5627efa2ab1",
+		"trap_paths":  "/.env",
+		"ban_seconds": "60",
+		"ja4_rps":     "1",
+		"ja4_burst":   "1",
+	})
+	denied, limited := metricValue(t, "fingerprint_denied_total"),
+		metricValue(t, "fingerprint_limited_total")
+	trap, banned := metricValue(t, "fingerprint_trap_total"),
+		metricValue(t, "fingerprint_banned_total")
+
+	servePolicy(t, m, "GET", "/", "192.0.2.9:1111", "t13d1516h2_8daaf6152771_e5627efa2ab1", "")
+	servePolicy(t, m, "GET", "/.env", "192.0.2.10:1111", "", "")
+	servePolicy(t, m, "GET", "/", "192.0.2.10:1111", "", "")
+	const limitedJA4 = "q13d0313h3_55b375c5d22e_f902b76752af"
+	servePolicy(t, m, "GET", "/", "192.0.2.11:1111", limitedJA4, "")
+	servePolicy(t, m, "GET", "/", "192.0.2.11:1111", limitedJA4, "")
+
+	if got := metricValue(t, "fingerprint_denied_total"); got != denied+1 {
+		t.Fatalf("denied = %d, ожидалось %d", got, denied+1)
+	}
+	if got := metricValue(t, "fingerprint_trap_total"); got != trap+1 {
+		t.Fatalf("trap = %d, ожидалось %d", got, trap+1)
+	}
+	if got := metricValue(t, "fingerprint_banned_total"); got != banned+1 {
+		t.Fatalf("banned = %d, ожидалось %d", got, banned+1)
+	}
+	if got := metricValue(t, "fingerprint_limited_total"); got != limited+1 {
+		t.Fatalf("limited = %d, ожидалось %d", got, limited+1)
 	}
 }
