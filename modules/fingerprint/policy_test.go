@@ -138,3 +138,61 @@ func TestPolicyExcludePathBypasses(t *testing.T) {
 		t.Fatalf("код = %d, дошло = %v", code, reached)
 	}
 }
+
+func TestPolicyTrapReturns404AndBansIP(t *testing.T) {
+	m := newTestModule(t, map[string]string{"trap_paths": "/.env", "ban_seconds": "60"})
+	code, _, reached := servePolicy(t, m, "GET", "/.env", "192.0.2.9:1111", "t13d1516h2_8daaf6152771_e5627efa2ab1", "")
+	if code != http.StatusNotFound || reached {
+		t.Fatalf("ловушка: код = %d, дошло = %v", code, reached)
+	}
+	code, _, reached = servePolicy(t, m, "GET", "/", "192.0.2.9:1111", "t13d1516h2_8daaf6152771_e5627efa2ab1", "")
+	if code != http.StatusForbidden || reached {
+		t.Fatalf("после ловушки: код = %d, дошло = %v", code, reached)
+	}
+}
+
+func TestPolicyTrapBansJA4AcrossIPs(t *testing.T) {
+	m := newTestModule(t, map[string]string{"trap_paths": "/.git", "ban_seconds": "60"})
+	const ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1"
+	if code, _, _ := servePolicy(t, m, "GET", "/.git/config", "192.0.2.9:1111", ja4, ""); code != http.StatusNotFound {
+		t.Fatalf("ловушка: код = %d", code)
+	}
+	code, _, reached := servePolicy(t, m, "GET", "/", "198.51.100.7:2222", ja4, "")
+	if code != http.StatusForbidden || reached {
+		t.Fatalf("другой IP с тем же JA4: код = %d, дошло = %v", code, reached)
+	}
+}
+
+func TestPolicyBanExpires(t *testing.T) {
+	m := newTestModule(t, map[string]string{"trap_paths": "/.env", "ban_seconds": "60"})
+	servePolicy(t, m, "GET", "/.env", "192.0.2.9:1111", "", "")
+	m.bans.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	code, _, reached := servePolicy(t, m, "GET", "/", "192.0.2.9:1111", "", "")
+	if code != http.StatusOK || !reached {
+		t.Fatalf("после истечения бана: код = %d, дошло = %v", code, reached)
+	}
+}
+
+func TestPolicyBanZeroDoesNotBan(t *testing.T) {
+	m := newTestModule(t, map[string]string{"trap_paths": "/.env", "ban_seconds": "0"})
+	if code, _, _ := servePolicy(t, m, "GET", "/.env", "192.0.2.9:1111", "", ""); code != http.StatusNotFound {
+		t.Fatalf("ловушка: код = %d", code)
+	}
+	code, _, reached := servePolicy(t, m, "GET", "/", "192.0.2.9:1111", "", "")
+	if code != http.StatusOK || !reached {
+		t.Fatalf("ban_seconds=0 не должен банить: код = %d", code)
+	}
+}
+
+func TestPolicyBannedClientStillGetsHealth(t *testing.T) {
+	m := newTestModule(t, map[string]string{
+		"trap_paths":    "/.env",
+		"exclude_paths": "/healthz",
+		"ban_seconds":   "60",
+	})
+	servePolicy(t, m, "GET", "/.env", "192.0.2.9:1111", "", "")
+	code, _, reached := servePolicy(t, m, "GET", "/healthz", "192.0.2.9:1111", "", "")
+	if code != http.StatusOK || !reached {
+		t.Fatalf("health при бане: код = %d, дошло = %v", code, reached)
+	}
+}

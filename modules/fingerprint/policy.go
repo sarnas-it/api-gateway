@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -207,4 +208,64 @@ func isHexLen(s string, n int) bool {
 		}
 	}
 	return true
+}
+
+// policyMapMax — предел карт банов и лимитеров: под потоком разных адресов и
+// отпечатков память не должна расти без границы.
+const policyMapMax = 10000
+
+// banList — баны по ключу (ip:<addr>, ja4:<hash>) с TTL. Протухшие записи
+// убираются при чтении и при переполнении карты.
+type banList struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+	now   func() time.Time
+	max   int
+}
+
+func newBanList(now func() time.Time) *banList {
+	return &banList{until: map[string]time.Time{}, now: now, max: policyMapMax}
+}
+
+// ban ставит бан на d; d <= 0 — не банить.
+func (b *banList) ban(key string, d time.Duration) {
+	if key == "" || d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.until) >= b.max {
+		b.sweepLocked()
+	}
+	if len(b.until) >= b.max {
+		for k := range b.until {
+			delete(b.until, k)
+			break
+		}
+	}
+	b.until[key] = b.now().Add(d)
+}
+
+// banned проверяет бан и заодно выкидывает протухшую запись.
+func (b *banList) banned(key string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	until, ok := b.until[key]
+	if !ok {
+		return false
+	}
+	if b.now().After(until) {
+		delete(b.until, key)
+		return false
+	}
+	return true
+}
+
+func (b *banList) sweepLocked() {
+	now := b.now()
+	for k, until := range b.until {
+		if now.After(until) {
+			delete(b.until, k)
+		}
+	}
 }

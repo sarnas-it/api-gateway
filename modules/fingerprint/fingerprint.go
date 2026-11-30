@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"time"
 
 	"code.sarnas.ru/api-gateway/pkg/plugin"
 	"code.sarnas.ru/api-gateway/pkg/tlsfp"
@@ -76,6 +77,7 @@ type module struct {
 	// policy — правила deny/ловушек/лимита; пустая конфигурация ничего не
 	// делает и не стоит ни одной проверки на запрос.
 	policy policyConfig
+	bans   *banList
 }
 
 func (*module) Name() string { return "fingerprint" }
@@ -100,6 +102,7 @@ func (m *module) Configure(cfg map[string]string) error {
 		return err
 	}
 	m.policy = p
+	m.bans = newBanList(time.Now)
 	m.quic = tlsfp.NewQUICRegistry()
 	m.c4 = http.CanonicalHeaderKey(m.header4)
 	m.c3 = http.CanonicalHeaderKey(m.header3)
@@ -198,6 +201,20 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 		}
 
 		if m.policy.active() && !m.policy.excluded(r.URL.Path) {
+			ip := remoteIP(r)
+			if m.bans.banned("ip:"+ip) || (ja4 != "" && m.bans.banned("ja4:"+ja4)) {
+				http.Error(w, "клиент заблокирован", http.StatusForbidden)
+				return
+			}
+			if m.policy.trapped(r.URL.Path) {
+				m.bans.ban("ip:"+ip, m.policy.banFor)
+				if ja4 != "" {
+					m.bans.ban("ja4:"+ja4, m.policy.banFor)
+				}
+				// 404, а не 403: не подтверждаем, что путь вообще есть.
+				http.NotFound(w, r)
+				return
+			}
 			if m.policy.denied(ja4, ja3) {
 				http.Error(w, "отпечаток клиента запрещён", http.StatusForbidden)
 				return
@@ -222,6 +239,7 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 func newModule() *module {
 	m := &module{enabled: true, header4: "X-JA4", header3: "X-JA3", headerS: "X-FP-Source"}
 	m.quic = tlsfp.NewQUICRegistry()
+	m.bans = newBanList(time.Now)
 	m.c4 = http.CanonicalHeaderKey(m.header4)
 	m.c3 = http.CanonicalHeaderKey(m.header3)
 	m.cs = http.CanonicalHeaderKey(m.headerS)
