@@ -1515,7 +1515,10 @@ func (mp *MultiProxy) logTargets() {
 	}
 }
 
-func (mp *MultiProxy) httpRedirectHandler() http.Handler {
+// httpRedirectHandler отдаёт plaintext-запросы на уже обёрнутый публичный
+// обработчик: иначе при redirect_http: false HTTP-порт обходил бы middleware
+// модулей (в том числе политики отпечатка).
+func (mp *MultiProxy) httpRedirectHandler(proxy http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" || r.URL.Path == "/ready" {
 			w.WriteHeader(http.StatusOK)
@@ -1529,7 +1532,7 @@ func (mp *MultiProxy) httpRedirectHandler() http.Handler {
 			return
 		}
 		if cfg.TLS == nil || !cfg.TLS.RedirectHTTP {
-			mp.ServeHTTP(w, r)
+			proxy.ServeHTTP(w, r)
 			return
 		}
 		target := fmt.Sprintf("https://%s%s", r.Host, r.URL.RequestURI())

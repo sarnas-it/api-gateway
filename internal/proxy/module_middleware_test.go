@@ -67,3 +67,33 @@ func TestModulesAppliedOnceByAppMiddleware(t *testing.T) {
 		t.Fatalf("модуль применён %d раз на запрос, ожидался один", got)
 	}
 }
+
+// Plaintext-порт при redirect_http: false проксирует запросы сам; они должны
+// идти через ту же цепочку модулей, иначе политики отпечатка обходятся с :80.
+func TestPlainHTTPRedirectHandlerUsesWrappedProxy(t *testing.T) {
+	countingOnce.Do(func() { plugin.Register(countingMod) })
+
+	cfg := &config.Config{}
+	cfg.Server.Port = 8080
+	cfg.JWT.SecretKey = "test-secret"
+	cfg.JWT.Algorithm = "HS256"
+	cfg.TLS = &config.TLSConfig{RedirectHTTP: false}
+	cfg.Targets = []config.TargetConfig{{Name: "api", URL: "http://127.0.0.1:1"}}
+	mp, err := NewMultiProxy(cfg, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp.SetMiddleware(func(next http.Handler) http.Handler {
+		return plugin.ChainHTTP(next, plugin.HTTPMiddlewares())
+	})
+
+	public := mp.wrapMiddleware(http.Handler(mp))
+	h := mp.httpRedirectHandler(public)
+
+	countingMod.hits.Store(0)
+	req := httptest.NewRequest(http.MethodGet, "/api/x", nil)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if got := countingMod.hits.Load(); got != 1 {
+		t.Fatalf("plaintext-путь: модуль применён %d раз, ожидался один", got)
+	}
+}

@@ -250,7 +250,7 @@ func (mp *MultiProxy) startTLS() error {
 	}
 	mp.httpsServer = tlsServer
 
-	httpHandler := certManager.HTTPHandler(metricsOverHTTPHandler(publicHandler, mp.httpRedirectHandler()))
+	httpHandler := certManager.HTTPHandler(metricsOverHTTPHandler(publicHandler, mp.httpRedirectHandler(publicHandler)))
 	httpServer := &http.Server{
 		Addr:        fmt.Sprintf(":%d", tlsCfg.HTTPPort),
 		Handler:     httpHandler,
