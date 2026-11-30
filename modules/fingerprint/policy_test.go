@@ -5,8 +5,15 @@ import (
 	"expvar"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"code.sarnas.ru/api-gateway/pkg/plugin"
 )
 
 // newTestModule собирает модуль с конфигом и падает на ошибке конфигурации.
@@ -354,5 +361,162 @@ func TestPolicyActiveNoAllocs(t *testing.T) {
 
 	if allocs := testing.AllocsPerRun(100, func() { h.ServeHTTP(w, r) }); allocs != 0 {
 		t.Fatalf("активная политика аллоцирует: %v allocs/op", allocs)
+	}
+}
+
+func TestStateFileRequiresAbsolutePath(t *testing.T) {
+	if err := newModule().Configure(map[string]string{"state_file": "bans.json"}); err == nil {
+		t.Fatal("относительный state_file должен отвергаться")
+	}
+}
+
+func TestStateFilePersistsAndLoadsBans(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bans.json")
+	m := newTestModule(t, map[string]string{
+		"trap_paths":  "/.env",
+		"ban_seconds": "60",
+		"state_file":  path,
+	})
+	defer m.state.close()
+
+	const ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1"
+	servePolicy(t, m, "GET", "/.env", "192.0.2.9:1111", ja4, "")
+	m.state.flush(true)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("файл не записан: %v", err)
+	}
+	if !strings.Contains(string(data), "192.0.2.9") || !strings.Contains(string(data), ja4) {
+		t.Fatalf("в файле нет банов: %s", data)
+	}
+
+	restored := newTestModule(t, map[string]string{"state_file": path})
+	defer restored.state.close()
+	if !restored.bans.banned(banKey{banKindIP, "192.0.2.9"}) {
+		t.Fatal("бан IP не восстановлен")
+	}
+	if !restored.bans.banned(banKey{banKindJA4, ja4}) {
+		t.Fatal("бан JA4 не восстановлен")
+	}
+}
+
+func TestStateFileDropsExpiredAndIgnoresCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bans.json")
+	now := time.Now().UTC()
+	body := `{"bans":[` +
+		`{"kind":"ip","value":"192.0.2.1","until":"` + now.Add(time.Hour).Format(time.RFC3339) + `"},` +
+		`{"kind":"ip","value":"192.0.2.2","until":"` + now.Add(-time.Hour).Format(time.RFC3339) + `"}]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newTestModule(t, map[string]string{"state_file": path})
+	defer m.state.close()
+	if !m.bans.banned(banKey{banKindIP, "192.0.2.1"}) {
+		t.Fatal("активный бан не загружен")
+	}
+	if m.bans.banned(banKey{banKindIP, "192.0.2.2"}) {
+		t.Fatal("протухший бан не выкинут")
+	}
+
+	corrupt := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(corrupt, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := newTestModule(t, map[string]string{"state_file": corrupt})
+	defer bad.state.close()
+	if bad.bans.banned(banKey{banKindIP, "192.0.2.1"}) {
+		t.Fatal("битый файл не должен давать банов")
+	}
+}
+
+// Запись идёт в фоне: обработчик бана не ждёт диск.
+func TestStateWriteDoesNotBlockRequest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bans.json")
+	m := newTestModule(t, map[string]string{"trap_paths": "/.env", "ban_seconds": "60", "state_file": path})
+	defer m.state.close()
+	m.state.debounce = time.Hour // писатель не должен сработать сам
+
+	servePolicy(t, m, "GET", "/.env", "192.0.2.9:1111", "", "")
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("файл записан синхронно в обработчике")
+	}
+	m.state.flush(true)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("flush не записал файл: %v", err)
+	}
+}
+
+type fakeSink struct {
+	mu     sync.Mutex
+	events []fakeEvent
+}
+
+type fakeEvent struct {
+	name   string
+	fields map[string]any
+}
+
+func (f *fakeSink) PublishEvent(name string, fields map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, fakeEvent{name: name, fields: fields})
+}
+
+func (f *fakeSink) snapshot() []fakeEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeEvent(nil), f.events...)
+}
+
+func TestBanEventOncePerNewBan(t *testing.T) {
+	sink := &fakeSink{}
+	plugin.SetEventSink(sink)
+	defer plugin.SetEventSink(nil)
+
+	m := newTestModule(t, map[string]string{"trap_paths": "/.env", "ban_seconds": "60"})
+	servePolicy(t, m, "GET", "/.env", "192.0.2.9:1111", "", "")
+	servePolicy(t, m, "GET", "/", "192.0.2.9:1111", "", "") // уже забанен
+
+	events := sink.snapshot()
+	if len(events) != 1 {
+		t.Fatalf("событий = %d, ожидалось одно на новый бан", len(events))
+	}
+	if events[0].name != "fingerprint.ban" {
+		t.Fatalf("событие = %q", events[0].name)
+	}
+	if events[0].fields["kind"] != "ip" || events[0].fields["reason"] != "trap" ||
+		events[0].fields["value"] != "192.0.2.9" || events[0].fields["path"] != "/.env" {
+		t.Fatalf("поля события: %+v", events[0].fields)
+	}
+}
+
+func TestBanZeroDoesNotEmitEvent(t *testing.T) {
+	sink := &fakeSink{}
+	plugin.SetEventSink(sink)
+	defer plugin.SetEventSink(nil)
+
+	m := newTestModule(t, map[string]string{"trap_paths": "/.env", "ban_seconds": "0"})
+	servePolicy(t, m, "GET", "/.env", "192.0.2.9:1111", "", "")
+	if got := len(sink.snapshot()); got != 0 {
+		t.Fatalf("событий = %d при ban_seconds=0", got)
+	}
+}
+
+// Пачка банов схлопывается в одну запись: файл не переписывается на каждый бан.
+func TestStateWritesCoalesce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bans.json")
+	m := newTestModule(t, map[string]string{"state_file": path, "ban_seconds": "60"})
+	defer m.state.close()
+	m.state.debounce = time.Hour
+
+	before := stateWrites.Value()
+	for i := 0; i < 50; i++ {
+		m.ban(banKey{banKindIP, "192.0.2." + strconv.Itoa(i)}, "ip", "192.0.2."+strconv.Itoa(i), "trap", "", "/")
+	}
+	m.state.flush(false)
+	if got := stateWrites.Value() - before; got != 1 {
+		t.Fatalf("записей = %d на 50 банов, ожидалась одна", got)
 	}
 }

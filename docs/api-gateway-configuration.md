@@ -604,6 +604,23 @@ permissions:
 | `include_response_body` | bool | `false` | Публиковать тело ответа как `response_body` (только JSON, до 64 KiB) | `true` |
 | `batch_size` | int | `0`/`1` | `>1` включает батчинг HTTP-вебхука | `1000` |
 | `flush_interval` | duration | `200ms` | Максимальная задержка перед отправкой неполной пачки | `100ms` |
+| `events` | []string | `[]` | Доменные события модулей, которые публикует этот хук (например `fingerprint.ban`). Пусто — только request/response | `["fingerprint.ban"]` |
+
+### События модулей
+
+Если в `events` перечислены доменные события, хук получает их тем же
+транспортом (HTTP POST или NATS), но в отдельном формате и вне фильтров
+`trigger`/`methods`/`on_status_codes`:
+
+```json
+{"event":"fingerprint.ban","timestamp":"2026-11-30T18:00:00Z","fields":{
+  "kind":"ja4","value":"t13d1516h2_…","reason":"trap",
+  "ip":"203.0.113.7","path":"/.env","until":"2026-12-01T18:00:00Z"}}
+```
+
+Событие уходит один раз на новый бан; отправка идёт в фоне и не блокирует
+запрос. Очередь ограничена, при переполнении событие теряется, растёт
+`fingerprint_events_dropped_total`.
 
 ### Структура события
 

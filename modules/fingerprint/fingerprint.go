@@ -88,6 +88,7 @@ type module struct {
 	policy policyConfig
 	bans   *banList
 	limits *ja4Limiters
+	state  *stateStore
 }
 
 func (*module) Name() string { return "fingerprint" }
@@ -114,6 +115,11 @@ func (m *module) Configure(cfg map[string]string) error {
 	m.policy = p
 	m.bans = newBanList(time.Now)
 	m.limits = newJA4Limiters(p.rps, p.burst)
+	if p.stateFile != "" {
+		m.state = newStateStore(p.stateFile, m.bans)
+		m.state.load()
+		m.state.start()
+	}
 	m.quic = tlsfp.NewQUICRegistry()
 	m.c4 = http.CanonicalHeaderKey(m.header4)
 	m.c3 = http.CanonicalHeaderKey(m.header3)
@@ -188,6 +194,22 @@ func (m *module) ConnContext(ctx context.Context, c net.Conn) context.Context {
 	return context.WithValue(ctx, ctxKey{}, &holder{f: f})
 }
 
+// ban ставит бан и сообщает о нём один раз — в файл состояния и в хуки.
+func (m *module) ban(key banKey, kind, value, reason, ip, path string) {
+	if !m.bans.ban(key, m.policy.banFor) {
+		return
+	}
+	m.state.touch()
+	plugin.PublishEvent("fingerprint.ban", map[string]any{
+		"kind":   kind,
+		"value":  value,
+		"reason": reason,
+		"ip":     ip,
+		"path":   path,
+		"until":  time.Now().Add(m.policy.banFor).UTC(),
+	})
+}
+
 // Wrap проставляет заголовки. Заголовки от клиента вырезаются всегда: иначе
 // любой пришлёт свой X-JA4 и выдаст себя за браузер.
 func (m *module) Wrap(next http.Handler) http.Handler {
@@ -224,9 +246,9 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 				}
 				if m.policy.trapped(reqPath) {
 					metricTrap.Add(1)
-					m.bans.ban(banKey{banKindIP, ip}, m.policy.banFor)
+					m.ban(banKey{banKindIP, ip}, "ip", ip, "trap", ip, reqPath)
 					if ja4 != "" {
-						m.bans.ban(banKey{banKindJA4, ja4}, m.policy.banFor)
+						m.ban(banKey{banKindJA4, ja4}, "ja4", ja4, "trap", ip, reqPath)
 					}
 					// 404 без тела: не подтверждаем, что путь вообще есть.
 					w.WriteHeader(http.StatusNotFound)
