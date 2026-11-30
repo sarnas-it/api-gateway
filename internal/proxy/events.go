@@ -24,11 +24,16 @@ type moduleEventSink struct {
 
 	mu     sync.RWMutex
 	closed bool
+	wg     sync.WaitGroup
 }
 
 func newModuleEventSink(pub *Publisher) *moduleEventSink {
 	s := &moduleEventSink{pub: pub, ch: make(chan ModuleEvent, moduleEventQueue)}
-	go s.run()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.run()
+	}()
 	return s
 }
 
@@ -60,4 +65,5 @@ func (s *moduleEventSink) close() {
 	}
 	s.closed = true
 	close(s.ch)
+	s.wg.Wait()
 }

@@ -102,3 +102,28 @@ func TestModuleEventSinkDelivers(t *testing.T) {
 		t.Fatal("sink не доставил событие")
 	}
 }
+
+// Остановка прокси дожидается опустошения очереди: хвост событий не теряется.
+func TestModuleEventSinkDrainsOnClose(t *testing.T) {
+	body := make(chan []byte, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		body <- data
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	p := newEventPublisher(t, srv.URL, []string{"fingerprint.ban"})
+	sink := newModuleEventSink(p)
+	sink.PublishEvent("fingerprint.ban", map[string]any{"kind": "ip"})
+	sink.close()
+
+	select {
+	case data := <-body:
+		if len(data) == 0 {
+			t.Fatal("пустое событие")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("событие из очереди потеряно при закрытии")
+	}
+}

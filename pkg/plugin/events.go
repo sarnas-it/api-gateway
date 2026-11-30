@@ -30,3 +30,18 @@ func PublishEvent(name string, fields map[string]any) {
 		s.PublishEvent(name, fields)
 	}
 }
+
+// Stopper — модуль с фоновыми ресурсами, которые нужно корректно завершить
+// перед остановкой процесса (сбросить состояние на диск и т.п.).
+type Stopper interface {
+	Stop()
+}
+
+// StopModules останавливает модули в порядке регистрации.
+func StopModules() {
+	for _, m := range Modules() {
+		if s, ok := m.(Stopper); ok {
+			s.Stop()
+		}
+	}
+}
