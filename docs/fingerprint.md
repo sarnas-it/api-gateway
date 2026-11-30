@@ -103,6 +103,7 @@ plugins:
 | `exclude_paths` | пусто | что политика не трогает (`/healthz`, `/metrics`) |
 | `ban_seconds` | `86400` | срок бана; `0` — не банить |
 | `ja4_rps`, `ja4_burst` | `0`, `1` | лимит запросов в секунду на один JA4 |
+| `state_file` | пусто | абсолютный путь к файлу банов; пусто — без персиста |
 
 Путь перед префиксными проверками нормализуется (`//healthz` и `/./healthz`
 дают `/healthz`). Порядок: исключения → бан → ловушка → deny → лимит. Ловушка отвечает 404,
@@ -124,7 +125,42 @@ plugins:
 ```
 
 Метрики: `fingerprint_denied_total`, `fingerprint_limited_total`,
-`fingerprint_trap_total`, `fingerprint_banned_total` в `/metrics`.
+`fingerprint_trap_total`, `fingerprint_banned_total`,
+`fingerprint_state_writes_total`, `fingerprint_state_write_errors_total`,
+`fingerprint_state_loaded_total`, `fingerprint_events_dropped_total`.
+
+### Файл банов
+
+С `state_file` баны переживают рестарт шлюза. Запись не тормозит запросы:
+обработчик только поднимает флаг, файл пишет отдельная горутина с дебаунсом
+300 мс и не чаще раза в секунду; снапшот снимается под мьютексом карты, а
+`write+rename` идут без блокировок. Формат:
+
+```json
+{"bans":[{"kind":"ip","value":"203.0.113.7","until":"2026-12-01T18:00:00Z"}]}
+```
+
+Каталог `0750`, файл `0600`; запись атомарная (`tmp` → `rename`). Битый файл
+не мешает старту: шлюз поднимается с пустыми банами и считает
+`fingerprint_state_write_errors_total`. Владелец файла — один процесс.
+Лимитер в файл не пишется: после рестарта бакеты сбрасываются.
+
+### Событие в хуки
+
+При новом бане модуль публикует `fingerprint.ban` через существующий механизм
+вебхуков/NATS — достаточно добавить событие в `webhooks[].events`:
+
+```yaml
+webhooks:
+  - name: guard
+    transport: webhook
+    webhook_url: "https://guard.example/bans"
+    events: ["fingerprint.ban"]
+```
+
+Поля события: `kind` (`ip`/`ja4`), `value`, `reason` (`trap`), `ip`, `path`,
+`until`. Дубли не шлются: только новый бан. Подробности формата —
+[`api-gateway-configuration.md`](api-gateway-configuration.md#события-модулей).
 
 ## Как считается
 

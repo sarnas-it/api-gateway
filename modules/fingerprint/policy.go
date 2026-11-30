@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,13 +20,14 @@ import (
 // и как часто. Решения принимаются в Wrap по отпечатку из контекста
 // соединения, а не по заголовкам запроса.
 type policyConfig struct {
-	denyJA4 map[string]struct{}
-	denyJA3 map[string]struct{}
-	traps   []string
-	exclude []string
-	banFor  time.Duration
-	rps     float64
-	burst   int
+	denyJA4   map[string]struct{}
+	denyJA3   map[string]struct{}
+	traps     []string
+	exclude   []string
+	banFor    time.Duration
+	rps       float64
+	burst     int
+	stateFile string
 }
 
 // policyKeys — все допустимые ключи секции. Опечатка в имени должна падать
@@ -42,6 +44,7 @@ var policyKeys = map[string]struct{}{
 	"ban_seconds":   {},
 	"ja4_rps":       {},
 	"ja4_burst":     {},
+	"state_file":    {},
 }
 
 const defaultBanSeconds = 86400
@@ -113,6 +116,12 @@ func parsePolicyConfig(cfg map[string]string) (policyConfig, error) {
 	}
 	if p.rps > 0 && p.burst < 1 {
 		return p, fmt.Errorf("ja4_burst: при ja4_rps > 0 нужен burst >= 1")
+	}
+	if v := strings.TrimSpace(cfg["state_file"]); v != "" {
+		if !filepath.IsAbs(v) {
+			return p, fmt.Errorf("state_file: нужен абсолютный путь, получено %q", v)
+		}
+		p.stateFile = v
 	}
 	return p, nil
 }
@@ -296,13 +305,16 @@ func newBanList(now func() time.Time) *banList {
 	return &banList{until: map[banKey]time.Time{}, now: now, max: policyMapMax}
 }
 
-// ban ставит бан на d; d <= 0 — не банить.
-func (b *banList) ban(key banKey, d time.Duration) {
+// ban ставит бан на d и сообщает, был ли ключ забанен раньше. d <= 0 — не банить.
+func (b *banList) ban(key banKey, d time.Duration) bool {
 	if key.value == "" || d <= 0 {
-		return
+		return false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	now := b.now()
+	until, existed := b.until[key]
+	wasActive := existed && now.Before(until)
 	if len(b.until) >= b.max {
 		b.sweepLocked()
 	}
@@ -312,7 +324,46 @@ func (b *banList) ban(key banKey, d time.Duration) {
 			break
 		}
 	}
-	b.until[key] = b.now().Add(d)
+	b.until[key] = now.Add(d)
+	return !wasActive
+}
+
+// banUntil восстанавливает бан из файла состояния.
+func (b *banList) banUntil(key banKey, until time.Time) {
+	if key.value == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !until.After(b.now()) {
+		return
+	}
+	if len(b.until) >= b.max {
+		b.sweepLocked()
+	}
+	if len(b.until) >= b.max {
+		return
+	}
+	b.until[key] = until
+}
+
+// snapshot отдаёт активные баны и заодно убирает протухшие.
+func (b *banList) snapshot(now time.Time) []banRecord {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]banRecord, 0, len(b.until))
+	for k, until := range b.until {
+		if !now.Before(until) {
+			delete(b.until, k)
+			continue
+		}
+		kind := "ip"
+		if k.kind == banKindJA4 {
+			kind = "ja4"
+		}
+		out = append(out, banRecord{Kind: kind, Value: k.value, Until: until.UTC()})
+	}
+	return out
 }
 
 // banned проверяет бан и заодно выкидывает протухшую запись.

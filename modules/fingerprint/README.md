@@ -62,6 +62,7 @@ plugins:
 | `ban_seconds` | `86400` | срок бана; `0` — не банить |
 | `ja4_rps` | `0` | запросов в секунду на JA4; `0` — без лимита |
 | `ja4_burst` | `1` | запас burst при `ja4_rps > 0` |
+| `state_file` | пусто | абсолютный путь к файлу банов; пусто — без персиста |
 
 Порядок проверок на запросе: исключения → бан → ловушка → deny → лимит.
 Путь нормализуется до проверок (`//healthz` и `/./healthz` — это `/healthz`).
@@ -69,7 +70,14 @@ plugins:
 или отпечатка не помогает. Без отпечатка (нет TLS, keep-alive, модуль
 выключен) deny и лимит не применяются, но ловушки и бан по IP работают.
 Метрики: `fingerprint_denied_total`, `fingerprint_limited_total`,
-`fingerprint_trap_total`, `fingerprint_banned_total` в `/metrics`.
+`fingerprint_trap_total`, `fingerprint_banned_total`,
+`fingerprint_state_writes_total`, `fingerprint_state_write_errors_total`,
+`fingerprint_state_loaded_total`, `fingerprint_events_dropped_total` в `/metrics`.
+
+Баны с `state_file` переживают рестарт: обработчик только поднимает флаг,
+пишет отдельная горутина (дебаунс 300 мс, не чаще раза в секунду, атомарный
+`tmp` → `rename`, файл `0600`). Запись в хуки — событие `fingerprint.ban`
+через `webhooks[].events`, один раз на новый бан.
 
 ```yaml
 plugins:
