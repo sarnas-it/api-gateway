@@ -53,9 +53,12 @@ docker build --build-arg WITH_FINGERPRINT=true -t api-gateway:fp .
 - fp-артефакт помечается суффиксом `-fp` (`api-gateway-fp`, образ
   `ghcr.io/sarnas-it/api-gateway:latest-fp`, архив `..._linux_amd64-fp`), чтобы
   варианты нельзя было перепутать при выкатке;
-- **сейчас `release.yml` (goreleaser) и CI-сборка образа собирают только
-  стандартный релиз.** Второй релиз с флагом — отдельный прогон/джоба; до его
-  заведения fp-бинарник и образ собираются вручную:
+- оба релиза выходят автоматически: CI на `master` публикует образы `latest` и
+  `latest-fp` плюс `<sha>` и `<sha>-fp`; `release.yml` по тегу `v*` собирает
+  архивы `api-gateway_<версия>_<os>_<arch>.tar.gz` и `...-fp.tar.gz`, а также
+  `checksums-fp.txt` для fp-части.
+
+Локально fp-вариант собирается так:
 
 ```bash
 go build -o bin/xgate ./cmd/xgate
