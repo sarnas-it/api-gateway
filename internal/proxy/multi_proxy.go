@@ -1067,6 +1067,9 @@ func (mp *MultiProxy) handlePreflight(w http.ResponseWriter, r *http.Request) {
 }
 
 // ServeHTTP реализует http.Handler — делегирует в middleware цепочку
+// ServeHTTP проксирует запрос через внутреннюю цепочку. Middleware модулей
+// навешиваются на листенерах (plugin.ChainHTTP + SetMiddleware); прямой вызов
+// mp как http.Handler их не применит — собирайте handler через wrapMiddleware.
 func (mp *MultiProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mp.handler.ServeHTTP(w, r)
 }
