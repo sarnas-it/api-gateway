@@ -1320,8 +1320,10 @@ func (c *Config) validate() error {
 		if wh.Transport == TransportWebhook && wh.WebhookURL == "" {
 			return fmt.Errorf("webhook %s: webhook_url is required for webhook transport", wh.Name)
 		}
-		if wh.Trigger == "" {
-			return fmt.Errorf("webhook %s: trigger is required (on_request|on_response)", wh.Name)
+		// Хук только для доменных событий модулей может не иметь trigger:
+		// он не участвует в аудите запросов/ответов.
+		if wh.Trigger == "" && len(wh.Events) == 0 {
+			return fmt.Errorf("webhook %s: trigger is required (on_request|on_response) or events", wh.Name)
 		}
 	}
 

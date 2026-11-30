@@ -119,6 +119,10 @@ plugins:
     header: "X-Tenant"
 ```
 
+Модуль `fingerprint` дополнительно принимает `state_file` — абсолютный путь к
+файлу банов (персист между рестартами, подробности в
+[`fingerprint.md`](fingerprint.md)). Без ключа состояние только в памяти.
+
 ## http3
 
 HTTP/3 (QUIC) на том же TLS-конфиге. Требует `tls.enabled: true`.

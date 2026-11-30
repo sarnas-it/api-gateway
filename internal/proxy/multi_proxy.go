@@ -1433,6 +1433,9 @@ func (mp *MultiProxy) Stop(ctx context.Context) error {
 		mp.logger.Error("Tracer provider shutdown error", zap.Error(err))
 	}
 
+	// Модули сбрасывают своё состояние до закрытия хуков.
+	plugin.StopModules()
+
 	if mp.eventSink != nil {
 		mp.eventSink.close()
 	}

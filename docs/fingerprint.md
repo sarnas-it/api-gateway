@@ -127,7 +127,7 @@ plugins:
 Метрики: `fingerprint_denied_total`, `fingerprint_limited_total`,
 `fingerprint_trap_total`, `fingerprint_banned_total`,
 `fingerprint_state_writes_total`, `fingerprint_state_write_errors_total`,
-`fingerprint_state_loaded_total`, `fingerprint_events_dropped_total`.
+`fingerprint_state_loaded_total`, `fingerprint_events_dropped_total`, `fingerprint_events_published_total`.
 
 ### Файл банов
 
@@ -140,7 +140,9 @@ plugins:
 {"bans":[{"kind":"ip","value":"203.0.113.7","until":"2026-12-01T18:00:00Z"}]}
 ```
 
-Каталог `0750`, файл `0600`; запись атомарная (`tmp` → `rename`). Битый файл
+Каталог `0750`, файл `0600`; запись атомарная (`tmp` → `rename`). При штатной
+остановке шлюза баны сбрасываются на диск, при ошибке записи попытка
+повторяется. Битый файл
 не мешает старту: шлюз поднимается с пустыми банами и считает
 `fingerprint_state_write_errors_total`. Владелец файла — один процесс.
 Лимитер в файл не пишется: после рестарта бакеты сбрасываются.
@@ -159,7 +161,10 @@ webhooks:
 ```
 
 Поля события: `kind` (`ip`/`ja4`), `value`, `reason` (`trap`), `ip`, `path`,
-`until`. Дубли не шлются: только новый бан. Подробности формата —
+`until`. Дубли не шлются: только новый бан. Ловушка с TLS-клиентом ставит два
+бана — по IP и по JA4, поэтому приходит два события; потребитель может
+дедуплицировать по `ip`+`path`. `trigger` у хука только для событий можно не
+указывать. Подробности формата —
 [`api-gateway-configuration.md`](api-gateway-configuration.md#события-модулей).
 
 ## Как считается

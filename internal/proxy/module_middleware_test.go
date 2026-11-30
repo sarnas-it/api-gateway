@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -13,10 +14,15 @@ import (
 	"code.sarnas.ru/api-gateway/pkg/plugin"
 )
 
-// countingModule считает, сколько раз его middleware применилось к запросам.
-type countingModule struct{ hits atomic.Int64 }
+// countingModule считает применения middleware и вызовы Stop.
+type countingModule struct {
+	hits    atomic.Int64
+	stopped atomic.Int64
+}
 
 func (*countingModule) Name() string { return "test-counting-module" }
+
+func (c *countingModule) Stop() { c.stopped.Add(1) }
 
 func (c *countingModule) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -95,5 +101,28 @@ func TestPlainHTTPRedirectHandlerUsesWrappedProxy(t *testing.T) {
 	h.ServeHTTP(httptest.NewRecorder(), req)
 	if got := countingMod.hits.Load(); got != 1 {
 		t.Fatalf("plaintext-путь: модуль применён %d раз, ожидался один", got)
+	}
+}
+
+// MultiProxy.Stop обязан останавливать модули: иначе модуль с фоновым
+// состоянием (файл банов) теряет незаписанные данные при рестарте.
+func TestStopModulesOnProxyStop(t *testing.T) {
+	countingOnce.Do(func() { plugin.Register(countingMod) })
+
+	cfg := &config.Config{}
+	cfg.Server.Port = 8080
+	cfg.JWT.SecretKey = "test-secret"
+	cfg.JWT.Algorithm = "HS256"
+	cfg.Targets = []config.TargetConfig{{Name: "api", URL: "http://127.0.0.1:1"}}
+	mp, err := NewMultiProxy(cfg, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	countingMod.stopped.Store(0)
+	if err := mp.Stop(context.Background()); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if got := countingMod.stopped.Load(); got != 1 {
+		t.Fatalf("модуль остановлен %d раз, ожидался один", got)
 	}
 }

@@ -72,12 +72,13 @@ plugins:
 Метрики: `fingerprint_denied_total`, `fingerprint_limited_total`,
 `fingerprint_trap_total`, `fingerprint_banned_total`,
 `fingerprint_state_writes_total`, `fingerprint_state_write_errors_total`,
-`fingerprint_state_loaded_total`, `fingerprint_events_dropped_total` в `/metrics`.
+`fingerprint_state_loaded_total`, `fingerprint_events_dropped_total`, `fingerprint_events_published_total` в `/metrics`.
 
 Баны с `state_file` переживают рестарт: обработчик только поднимает флаг,
 пишет отдельная горутина (дебаунс 300 мс, не чаще раза в секунду, атомарный
 `tmp` → `rename`, файл `0600`). Запись в хуки — событие `fingerprint.ban`
-через `webhooks[].events`, один раз на новый бан.
+через `webhooks[].events`, один раз на новый бан; ловушка с TLS даёт два
+события (IP и JA4). При остановке шлюза баны сбрасываются на диск.
 
 ```yaml
 plugins:
