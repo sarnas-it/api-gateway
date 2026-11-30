@@ -213,6 +213,49 @@ func isJSONContentType(ct string) bool {
 
 // CaptureResponseBodies — нужно ли собирать тело ответа для запросов
 // (хотя бы один on_response вебхук с include_response_body).
+// ModuleEvent — доменное событие модуля (бан, лимит и т.п.).
+type ModuleEvent struct {
+	Event     string         `json:"event"`
+	Timestamp time.Time      `json:"timestamp"`
+	Fields    map[string]any `json:"fields"`
+}
+
+// PublishModuleEvent рассылает событие в те хуки, где оно включено в events.
+// Вызывается из горутины-писателя событий, не с горячего пути запроса.
+func (p *Publisher) PublishModuleEvent(ev ModuleEvent) {
+	if p == nil {
+		return
+	}
+	data, err := json.Marshal(ev)
+	if err != nil {
+		p.log.Error("failed to marshal module event", zap.Error(err), zap.String("event", ev.Event))
+		return
+	}
+	for _, wh := range p.webhooks {
+		if !wh.HasEvent(ev.Event) {
+			continue
+		}
+		p.sendModuleEvent(wh, data, ev.Event)
+	}
+}
+
+func (p *Publisher) sendModuleEvent(wh config.WebhookConfig, data []byte, event string) {
+	switch wh.Transport {
+	case config.TransportNATS:
+		if p.nc == nil {
+			p.log.Warn("NATS not connected, skipping module event", zap.String("event", event))
+			return
+		}
+		if err := p.nc.Publish(wh.Subject, data); err != nil {
+			p.log.Error("failed to publish module event to NATS", zap.Error(err), zap.String("subject", wh.Subject))
+			return
+		}
+		p.log.Debug("published module event", zap.String("event", event), zap.String("subject", wh.Subject))
+	case config.TransportWebhook:
+		p.doWebhook(context.Background(), wh, data)
+	}
+}
+
 func (p *Publisher) CaptureResponseBodies() bool {
 	if p == nil {
 		return false

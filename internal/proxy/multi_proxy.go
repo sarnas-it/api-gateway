@@ -33,6 +33,7 @@ import (
 	"code.sarnas.ru/api-gateway/internal/identity"
 	"code.sarnas.ru/api-gateway/internal/jwtutil"
 	"code.sarnas.ru/api-gateway/internal/permissions"
+	"code.sarnas.ru/api-gateway/pkg/plugin"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -211,6 +212,7 @@ type MultiProxy struct {
 	permissionsManager *permissions.Manager
 	identity           *identity.Manager
 	publisher          *Publisher
+	eventSink          *moduleEventSink
 	trustedProxies     []*net.IPNet
 	certmagicStop      func()
 	// middleware оборачивает публичный обработчик; задаётся до Start.
@@ -326,9 +328,15 @@ func NewMultiProxy(cfg *config.Config, logger *zap.Logger) (*MultiProxy, error) 
 			return nil, fmt.Errorf("failed to create publisher: %w", err)
 		}
 		mp.publisher = publisher
+		mp.eventSink = newModuleEventSink(publisher)
+		plugin.SetEventSink(mp.eventSink)
 		logger.Info("Webhook publisher enabled",
 			zap.Int("webhooks", len(cfg.Webhooks)),
 		)
+	} else {
+		// Ни одного хука — событий модулей нет; сбрасываем приёмник от прошлого
+		// экземпляра (важно для тестов, которые создают прокси подряд).
+		plugin.SetEventSink(nil)
 	}
 
 	// Сжатие — снаружи всей цепочки: так оно покрывает и прокси, и статику,
@@ -1425,6 +1433,9 @@ func (mp *MultiProxy) Stop(ctx context.Context) error {
 		mp.logger.Error("Tracer provider shutdown error", zap.Error(err))
 	}
 
+	if mp.eventSink != nil {
+		mp.eventSink.close()
+	}
 	if mp.publisher != nil {
 		mp.publisher.Close()
 	}

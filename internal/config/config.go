@@ -628,6 +628,19 @@ type WebhookConfig struct {
 	// FlushInterval — максимальная задержка перед отправкой неполной пачки.
 	// По умолчанию 200ms (используется только при BatchSize > 1).
 	FlushInterval time.Duration `yaml:"flush_interval"`
+	// Events — доменные события модулей, которые публикует этот хук
+	// (например "fingerprint.ban"). Пусто — только request/response.
+	Events []string `yaml:"events"`
+}
+
+// HasEvent — включено ли доменное событие модуля в этот хук.
+func (w WebhookConfig) HasEvent(name string) bool {
+	for _, e := range w.Events {
+		if e == name {
+			return true
+		}
+	}
+	return false
 }
 
 // IncludeRequestBodyEnabled возвращает эффективное значение include_request_body
