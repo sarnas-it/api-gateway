@@ -73,6 +73,9 @@ type module struct {
 	c4 string
 	c3 string
 	cs string
+	// policy — правила deny/ловушек/лимита; пустая конфигурация ничего не
+	// делает и не стоит ни одной проверки на запрос.
+	policy policyConfig
 }
 
 func (*module) Name() string { return "fingerprint" }
@@ -92,6 +95,11 @@ func (m *module) Configure(cfg map[string]string) error {
 		m.headerS = "X-FP-Source"
 	}
 	m.enabled = cfg["enabled"] != "false"
+	p, err := parsePolicyConfig(cfg)
+	if err != nil {
+		return err
+	}
+	m.policy = p
 	m.quic = tlsfp.NewQUICRegistry()
 	m.c4 = http.CanonicalHeaderKey(m.header4)
 	m.c3 = http.CanonicalHeaderKey(m.header3)
@@ -176,19 +184,34 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 		delete(r.Header, m.c3)
 		delete(r.Header, m.cs)
 
+		var v fpValues
 		if h, ok := r.Context().Value(ctxKey{}).(*holder); ok {
 			// values() один раз на соединение; дальше — только чтение.
-			if v := h.values(); len(v.ja4v) > 0 || len(v.ja3v) > 0 {
-				if len(v.ja4v) > 0 {
-					r.Header[m.c4] = v.ja4v
-				}
-				if len(v.ja3v) > 0 {
-					r.Header[m.c3] = v.ja3v
-				}
-				if len(v.srcv) > 0 {
-					r.Header[m.cs] = v.srcv
-				}
+			v = *h.values()
+		}
+		var ja4, ja3 string
+		if len(v.ja4v) > 0 {
+			ja4 = v.ja4v[0]
+		}
+		if len(v.ja3v) > 0 {
+			ja3 = v.ja3v[0]
+		}
+
+		if m.policy.active() && !m.policy.excluded(r.URL.Path) {
+			if m.policy.denied(ja4, ja3) {
+				http.Error(w, "отпечаток клиента запрещён", http.StatusForbidden)
+				return
 			}
+		}
+
+		if len(v.ja4v) > 0 {
+			r.Header[m.c4] = v.ja4v
+		}
+		if len(v.ja3v) > 0 {
+			r.Header[m.c3] = v.ja3v
+		}
+		if len(v.srcv) > 0 {
+			r.Header[m.cs] = v.srcv
 		}
 		next.ServeHTTP(w, r)
 	})

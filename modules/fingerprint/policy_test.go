@@ -1,0 +1,140 @@
+package fingerprint
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+// newTestModule собирает модуль с конфигом и падает на ошибке конфигурации.
+func newTestModule(t *testing.T, cfg map[string]string) *module {
+	t.Helper()
+	m := newModule()
+	if err := m.Configure(cfg); err != nil {
+		t.Fatalf("конфиг: %v", err)
+	}
+	return m
+}
+
+// withFP кладёт отпечаток в контекст так, как это делает ConnContext.
+func withFP(r *http.Request, ja4, ja3 string) *http.Request {
+	v := fpValues{srcv: []string{sourceGateway}}
+	if ja4 != "" {
+		v.ja4v = []string{ja4}
+	}
+	if ja3 != "" {
+		v.ja3v = []string{ja3}
+	}
+	return r.WithContext(context.WithValue(r.Context(), ctxKey{}, &holder{v: v}))
+}
+
+// servePolicy прогоняет запрос через Wrap и возвращает код, Retry-After и
+// признак того, что запрос дошёл до следующего обработчика.
+func servePolicy(t *testing.T, m *module, method, path, remote, ja4, ja3 string) (code int, retryAfter string, reached bool) {
+	t.Helper()
+	h := m.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	r := httptest.NewRequest(method, path, nil)
+	if remote != "" {
+		r.RemoteAddr = remote
+	}
+	if ja4 != "" || ja3 != "" {
+		r = withFP(r, ja4, ja3)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w.Code, w.Header().Get("Retry-After"), reached
+}
+
+func TestConfigureRejectsUnknownPolicyKey(t *testing.T) {
+	m := newModule()
+	if err := m.Configure(map[string]string{"deny_ja": "x"}); err == nil {
+		t.Fatal("опечатка в ключе должна быть ошибкой")
+	}
+}
+
+func TestConfigurePolicyDefaults(t *testing.T) {
+	m := newTestModule(t, nil)
+	if m.policy.banFor != 24*time.Hour {
+		t.Fatalf("banFor = %v", m.policy.banFor)
+	}
+	if m.policy.burst < 1 {
+		t.Fatalf("burst = %d", m.policy.burst)
+	}
+}
+
+func TestConfigureParsesDenyLists(t *testing.T) {
+	m := newTestModule(t, map[string]string{
+		"deny_ja4": "T13D1516H2_8DAAF6152771_E5627EFA2AB1, q13d0313h3_55b375c5d22e_f902b76752af",
+		"deny_ja3": "4EA056E63B7910CBF543F0C095064DFE",
+	})
+	if !m.policy.denied("t13d1516h2_8daaf6152771_e5627efa2ab1", "") {
+		t.Fatal("JA4 в верхнем регистре не нормализован")
+	}
+	if !m.policy.denied("", "4ea056e63b7910cbf543f0c095064dfe") {
+		t.Fatal("JA3 не принят")
+	}
+}
+
+func TestConfigureRejectsBadHashesAndPaths(t *testing.T) {
+	for _, cfg := range []map[string]string{
+		{"deny_ja4": "не-хеш"},
+		{"deny_ja3": "1234"},
+		{"trap_paths": "wp-login.php"},
+		{"exclude_paths": "healthz"},
+		{"ban_seconds": "-1"},
+		{"ja4_rps": "-1"},
+		{"ja4_rps": "5", "ja4_burst": "0"},
+	} {
+		if err := newModule().Configure(cfg); err == nil {
+			t.Fatalf("конфиг %v должен отвергаться", cfg)
+		}
+	}
+}
+
+func TestPolicyDeniesJA4(t *testing.T) {
+	m := newTestModule(t, map[string]string{
+		"deny_ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
+	})
+	code, _, reached := servePolicy(t, m, "GET", "/", "192.0.2.1:1000",
+		"t13d1516h2_8daaf6152771_e5627efa2ab1", "")
+	if code != http.StatusForbidden || reached {
+		t.Fatalf("код = %d, дошло = %v", code, reached)
+	}
+}
+
+func TestPolicyDeniesJA3WhenNoJA4(t *testing.T) {
+	m := newTestModule(t, map[string]string{
+		"deny_ja3": "4ea056e63b7910cbf543f0c095064dfe",
+	})
+	code, _, reached := servePolicy(t, m, "GET", "/", "192.0.2.1:1000", "", "4ea056e63b7910cbf543f0c095064dfe")
+	if code != http.StatusForbidden || reached {
+		t.Fatalf("код = %d, дошло = %v", code, reached)
+	}
+}
+
+func TestPolicyNoFingerprintNotDenied(t *testing.T) {
+	m := newTestModule(t, map[string]string{
+		"deny_ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
+	})
+	code, _, reached := servePolicy(t, m, "GET", "/", "192.0.2.1:1000", "", "")
+	if code != http.StatusOK || !reached {
+		t.Fatalf("код = %d, дошло = %v", code, reached)
+	}
+}
+
+func TestPolicyExcludePathBypasses(t *testing.T) {
+	m := newTestModule(t, map[string]string{
+		"deny_ja4":      "t13d1516h2_8daaf6152771_e5627efa2ab1",
+		"exclude_paths": "/healthz",
+	})
+	code, _, reached := servePolicy(t, m, "GET", "/healthz", "192.0.2.1:1000",
+		"t13d1516h2_8daaf6152771_e5627efa2ab1", "")
+	if code != http.StatusOK || !reached {
+		t.Fatalf("код = %d, дошло = %v", code, reached)
+	}
+}
