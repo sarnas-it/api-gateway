@@ -22,6 +22,10 @@ import (
 
 type ctxKey struct{}
 
+// appliedKey помечает запрос, который уже прошёл политику: модуль может быть
+// обёрнут дважды, а token bucket — нет.
+type appliedKey struct{}
+
 // sourceGateway — значение заголовка источника: отпечаток посчитал шлюз.
 const sourceGateway = "gateway"
 
@@ -211,21 +215,34 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 			ja3 = v.ja3v[0]
 		}
 
-		if m.policy.active() && !m.policy.excluded(r.URL.Path) {
+		if m.policy.active() {
+			// Страховка от двойной обёртки: политика применяется один раз на
+			// запрос, иначе лимитер съедал бы два токена.
+			if r.Context().Value(appliedKey{}) != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), appliedKey{}, true))
+
+			reqPath := cleanPath(r.URL.Path)
+			if m.policy.excluded(reqPath) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			ip := remoteIP(r)
 			if m.bans.banned("ip:"+ip) || (ja4 != "" && m.bans.banned("ja4:"+ja4)) {
 				metricBannedHits.Add(1)
 				http.Error(w, "клиент заблокирован", http.StatusForbidden)
 				return
 			}
-			if m.policy.trapped(r.URL.Path) {
+			if m.policy.trapped(reqPath) {
 				metricTrap.Add(1)
 				m.bans.ban("ip:"+ip, m.policy.banFor)
 				if ja4 != "" {
 					m.bans.ban("ja4:"+ja4, m.policy.banFor)
 				}
-				// 404, а не 403: не подтверждаем, что путь вообще есть.
-				http.NotFound(w, r)
+				// 404 без тела: не подтверждаем, что путь вообще есть.
+				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			if m.policy.denied(ja4, ja3) {

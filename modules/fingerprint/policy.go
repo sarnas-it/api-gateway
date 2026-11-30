@@ -2,8 +2,10 @@ package fingerprint
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/http"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -86,16 +88,19 @@ func parsePolicyConfig(cfg map[string]string) (policyConfig, error) {
 	}
 
 	if v := strings.TrimSpace(cfg["ban_seconds"]); v != "" {
-		n, err := strconv.Atoi(v)
+		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
 			return p, fmt.Errorf("ban_seconds: нужно целое >= 0, получено %q", v)
+		}
+		if n > maxBanSeconds {
+			return p, fmt.Errorf("ban_seconds: не больше %d, получено %q", maxBanSeconds, v)
 		}
 		p.banFor = time.Duration(n) * time.Second
 	}
 	if v := strings.TrimSpace(cfg["ja4_rps"]); v != "" {
 		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || f < 0 {
-			return p, fmt.Errorf("ja4_rps: нужно число >= 0, получено %q", v)
+		if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+			return p, fmt.Errorf("ja4_rps: нужно конечное число >= 0, получено %q", v)
 		}
 		p.rps = f
 	}
@@ -118,10 +123,20 @@ func (p policyConfig) active() bool {
 }
 
 // excluded — путь, который политика не трогает (health, метрики).
-func (p policyConfig) excluded(path string) bool { return hasPrefix(path, p.exclude) }
+// Путь приходит уже очищенным: //healthz и /./healthz — тот же /healthz.
+func (p policyConfig) excluded(cleaned string) bool { return hasPrefix(cleaned, p.exclude) }
 
 // trapped — путь-ловушка: его не должно быть видно роботам.
-func (p policyConfig) trapped(path string) bool { return hasPrefix(path, p.traps) }
+func (p policyConfig) trapped(cleaned string) bool { return hasPrefix(cleaned, p.traps) }
+
+// cleanPath сводит //, /./ и .. к канону до префиксных проверок: иначе
+// ловушку /.env обходят запросом //.env или /./.env.
+func cleanPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	return path.Clean(p)
+}
 
 // denied — отпечаток в списке запрета. Проверяются оба: JA4 основной,
 // JA3 остаётся для старых клиентов и фильтров.
@@ -183,16 +198,45 @@ func hasPrefix(path string, prefixes []string) bool {
 }
 
 // validJA4 — форма t13d1516h2_<12 hex>_<12 hex> (префикс q для QUIC).
+// Первая часть строго 10 символов: протокол, версия, SNI, два счётчика, ALPN.
 func validJA4(s string) bool {
 	parts := strings.Split(s, "_")
-	if len(parts) != 3 || len(parts[0]) < 9 || len(parts[0]) > 12 {
+	if len(parts) != 3 || len(parts[0]) != 10 {
 		return false
 	}
-	if parts[0][0] != 't' && parts[0][0] != 'q' {
+	a := parts[0]
+	if a[0] != 't' && a[0] != 'q' {
+		return false
+	}
+	if !knownJA4Version(a[1:3]) {
+		return false
+	}
+	if a[3] != 'd' && a[3] != 'i' {
+		return false
+	}
+	if !isDigits(a[4:8]) {
 		return false
 	}
 	for _, p := range parts[1:] {
 		if !isHexLen(p, 12) {
+			return false
+		}
+	}
+	return true
+}
+
+// knownJA4Version — двухсимвольная версия из спеки JA4.
+func knownJA4Version(v string) bool {
+	switch v {
+	case "13", "12", "11", "10", "s3", "s2", "d1", "d2", "d3", "00":
+		return true
+	}
+	return false
+}
+
+func isDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
 			return false
 		}
 	}
@@ -215,6 +259,10 @@ func isHexLen(s string, n int) bool {
 // policyMapMax — предел карт банов и лимитеров: под потоком разных адресов и
 // отпечатков память не должна расти без границы.
 const policyMapMax = 10000
+
+// maxBanSeconds — верхняя граница бана: 10 лет. Больше — опечатка, а не
+// намерение; переполнение duration молча отключало бы бан.
+const maxBanSeconds = int64(10 * 365 * 24 * 3600)
 
 // banList — баны по ключу (ip:<addr>, ja4:<hash>) с TTL. Протухшие записи
 // убираются при чтении и при переполнении карты.

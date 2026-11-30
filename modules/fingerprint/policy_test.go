@@ -90,6 +90,11 @@ func TestConfigureRejectsBadHashesAndPaths(t *testing.T) {
 		{"ban_seconds": "-1"},
 		{"ja4_rps": "-1"},
 		{"ja4_rps": "5", "ja4_burst": "0"},
+		{"deny_ja4": "t13d1516h_8daaf6152771_e5627efa2ab1"},
+		{"deny_ja4": "txxxxxxxxx_8daaf6152771_e5627efa2ab1"},
+		{"ban_seconds": "99999999999"},
+		{"ja4_rps": "NaN"},
+		{"ja4_rps": "Inf"},
 	} {
 		if err := newModule().Configure(cfg); err == nil {
 			t.Fatalf("конфиг %v должен отвергаться", cfg)
@@ -274,5 +279,67 @@ func TestPolicyMetricsIncrement(t *testing.T) {
 	}
 	if got := metricValue(t, "fingerprint_limited_total"); got != limited+1 {
 		t.Fatalf("limited = %d, ожидалось %d", got, limited+1)
+	}
+}
+
+// Модуль может оказаться обёрнутым дважды (ядро + приложение): политика
+// обязана примениться один раз, иначе token bucket тратит два токена.
+func TestPolicyDoubleWrapSingleToken(t *testing.T) {
+	m := newTestModule(t, map[string]string{"ja4_rps": "0.001", "ja4_burst": "1"})
+	const ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1"
+	h := m.Wrap(m.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+	do := func() int {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = "192.0.2.5:1111"
+		r = withFP(r, ja4, "")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := do(); code != http.StatusOK {
+		t.Fatalf("первый запрос = %d: двойная обёртка съела оба токена", code)
+	}
+	if code := do(); code != http.StatusTooManyRequests {
+		t.Fatalf("второй запрос = %d, ожидался 429", code)
+	}
+}
+
+// Ловушку нельзя обойти «неканоничным» путём: ядро нормализует его позже,
+// политика должна видеть тот же путь.
+func TestPolicyTrapCleansPath(t *testing.T) {
+	m := newTestModule(t, map[string]string{"trap_paths": "/.env", "ban_seconds": "0"})
+	for _, p := range []string{"/.env", "//.env", "/./.env"} {
+		if code, _, reached := servePolicy(t, m, "GET", p, "192.0.2.9:1111", "", ""); code != http.StatusNotFound || reached {
+			t.Fatalf("путь %q: код = %d, дошло = %v", p, code, reached)
+		}
+	}
+}
+
+func TestPolicyExcludeCleansPath(t *testing.T) {
+	m := newTestModule(t, map[string]string{
+		"deny_ja4":      "t13d1516h2_8daaf6152771_e5627efa2ab1",
+		"exclude_paths": "/healthz",
+	})
+	code, _, reached := servePolicy(t, m, "GET", "//healthz", "192.0.2.9:1111",
+		"t13d1516h2_8daaf6152771_e5627efa2ab1", "")
+	if code != http.StatusOK || !reached {
+		t.Fatalf("//healthz: код = %d, дошло = %v", code, reached)
+	}
+}
+
+func TestPolicyTrapBodyEmpty(t *testing.T) {
+	m := newTestModule(t, map[string]string{"trap_paths": "/.env", "ban_seconds": "0"})
+	h := m.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	r := httptest.NewRequest("GET", "/.env", nil)
+	r.RemoteAddr = "192.0.2.9:1111"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("код = %d", w.Code)
+	}
+	if w.Body.Len() != 0 {
+		t.Fatalf("тело ловушки = %q, ожидалось пустое", w.Body.String())
 	}
 }
