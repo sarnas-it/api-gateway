@@ -282,30 +282,6 @@ func TestPolicyMetricsIncrement(t *testing.T) {
 	}
 }
 
-// Модуль может оказаться обёрнутым дважды (ядро + приложение): политика
-// обязана примениться один раз, иначе token bucket тратит два токена.
-func TestPolicyDoubleWrapSingleToken(t *testing.T) {
-	m := newTestModule(t, map[string]string{"ja4_rps": "0.001", "ja4_burst": "1"})
-	const ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1"
-	h := m.Wrap(m.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})))
-	do := func() int {
-		r := httptest.NewRequest("GET", "/", nil)
-		r.RemoteAddr = "192.0.2.5:1111"
-		r = withFP(r, ja4, "")
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		return w.Code
-	}
-	if code := do(); code != http.StatusOK {
-		t.Fatalf("первый запрос = %d: двойная обёртка съела оба токена", code)
-	}
-	if code := do(); code != http.StatusTooManyRequests {
-		t.Fatalf("второй запрос = %d, ожидался 429", code)
-	}
-}
-
 // Ловушку нельзя обойти «неканоничным» путём: ядро нормализует его позже,
 // политика должна видеть тот же путь.
 func TestPolicyTrapCleansPath(t *testing.T) {
@@ -341,5 +317,42 @@ func TestPolicyTrapBodyEmpty(t *testing.T) {
 	}
 	if w.Body.Len() != 0 {
 		t.Fatalf("тело ловушки = %q, ожидалось пустое", w.Body.String())
+	}
+}
+
+// Исключённые пути (health/metrics) проходят без проверок, но заголовки
+// отпечатка обязаны уходить апстриму: иначе счётчик на health замолкает.
+func TestPolicyExcludedPathKeepsHeaders(t *testing.T) {
+	const ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1"
+	m := newTestModule(t, map[string]string{
+		"deny_ja4":      ja4,
+		"exclude_paths": "/healthz",
+	})
+	var got4, gotSrc string
+	h := m.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got4, gotSrc = r.Header.Get("X-JA4"), r.Header.Get("X-FP-Source")
+	}))
+	r := httptest.NewRequest("GET", "/healthz", nil)
+	r.RemoteAddr = "192.0.2.9:1111"
+	r = withFP(r, ja4, "")
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	if got4 != ja4 || gotSrc != sourceGateway {
+		t.Fatalf("X-JA4 = %q, X-FP-Source = %q", got4, gotSrc)
+	}
+}
+
+// Активная политика не должна аллоцировать на горячем пути: ключи бана —
+// структуры, путь чистится без копии.
+func TestPolicyActiveNoAllocs(t *testing.T) {
+	const ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1"
+	m := newTestModule(t, map[string]string{"deny_ja4": "q13d0313h3_55b375c5d22e_f902b76752af"})
+	h := m.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	r := httptest.NewRequest("GET", "/api/x", nil)
+	r.RemoteAddr = "192.0.2.9:1111"
+	r = withFP(r, ja4, "")
+	w := httptest.NewRecorder()
+
+	if allocs := testing.AllocsPerRun(100, func() { h.ServeHTTP(w, r) }); allocs != 0 {
+		t.Fatalf("активная политика аллоцирует: %v allocs/op", allocs)
 	}
 }

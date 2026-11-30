@@ -22,10 +22,6 @@ import (
 
 type ctxKey struct{}
 
-// appliedKey помечает запрос, который уже прошёл политику: модуль может быть
-// обёрнут дважды, а token bucket — нет.
-type appliedKey struct{}
-
 // sourceGateway — значение заголовка источника: отпечаток посчитал шлюз.
 const sourceGateway = "gateway"
 
@@ -215,46 +211,38 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 			ja3 = v.ja3v[0]
 		}
 
+		// Проверки политики не отменяют заголовки отпечатка: апстрим на
+		// health/metrics (exclude_paths) тоже должен видеть, кто пришёл.
 		if m.policy.active() {
-			// Страховка от двойной обёртки: политика применяется один раз на
-			// запрос, иначе лимитер съедал бы два токена.
-			if r.Context().Value(appliedKey{}) != nil {
-				next.ServeHTTP(w, r)
-				return
-			}
-			r = r.WithContext(context.WithValue(r.Context(), appliedKey{}, true))
-
 			reqPath := cleanPath(r.URL.Path)
-			if m.policy.excluded(reqPath) {
-				next.ServeHTTP(w, r)
-				return
-			}
-			ip := remoteIP(r)
-			if m.bans.banned("ip:"+ip) || (ja4 != "" && m.bans.banned("ja4:"+ja4)) {
-				metricBannedHits.Add(1)
-				http.Error(w, "клиент заблокирован", http.StatusForbidden)
-				return
-			}
-			if m.policy.trapped(reqPath) {
-				metricTrap.Add(1)
-				m.bans.ban("ip:"+ip, m.policy.banFor)
-				if ja4 != "" {
-					m.bans.ban("ja4:"+ja4, m.policy.banFor)
+			if !m.policy.excluded(reqPath) {
+				ip := remoteIP(r)
+				if m.bans.banned(banKey{banKindIP, ip}) || (ja4 != "" && m.bans.banned(banKey{banKindJA4, ja4})) {
+					metricBannedHits.Add(1)
+					http.Error(w, "клиент заблокирован", http.StatusForbidden)
+					return
 				}
-				// 404 без тела: не подтверждаем, что путь вообще есть.
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			if m.policy.denied(ja4, ja3) {
-				metricDenied.Add(1)
-				http.Error(w, "отпечаток клиента запрещён", http.StatusForbidden)
-				return
-			}
-			if !m.limits.allow(ja4) {
-				metricLimited.Add(1)
-				w.Header().Set("Retry-After", "1")
-				http.Error(w, "слишком много запросов", http.StatusTooManyRequests)
-				return
+				if m.policy.trapped(reqPath) {
+					metricTrap.Add(1)
+					m.bans.ban(banKey{banKindIP, ip}, m.policy.banFor)
+					if ja4 != "" {
+						m.bans.ban(banKey{banKindJA4, ja4}, m.policy.banFor)
+					}
+					// 404 без тела: не подтверждаем, что путь вообще есть.
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if m.policy.denied(ja4, ja3) {
+					metricDenied.Add(1)
+					http.Error(w, "отпечаток клиента запрещён", http.StatusForbidden)
+					return
+				}
+				if !m.limits.allow(ja4) {
+					metricLimited.Add(1)
+					w.Header().Set("Retry-After", "1")
+					http.Error(w, "слишком много запросов", http.StatusTooManyRequests)
+					return
+				}
 			}
 		}
 

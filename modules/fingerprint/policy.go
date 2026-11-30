@@ -217,6 +217,9 @@ func validJA4(s string) bool {
 	if !isDigits(a[4:8]) {
 		return false
 	}
+	if !isAlnumASCII(a[8]) || !isAlnumASCII(a[9]) {
+		return false
+	}
 	for _, p := range parts[1:] {
 		if !isHexLen(p, 12) {
 			return false
@@ -232,6 +235,10 @@ func knownJA4Version(v string) bool {
 		return true
 	}
 	return false
+}
+
+func isAlnumASCII(b byte) bool {
+	return b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }
 
 func isDigits(s string) bool {
@@ -264,22 +271,34 @@ const policyMapMax = 10000
 // намерение; переполнение duration молча отключало бы бан.
 const maxBanSeconds = int64(10 * 365 * 24 * 3600)
 
-// banList — баны по ключу (ip:<addr>, ja4:<hash>) с TTL. Протухшие записи
-// убираются при чтении и при переполнении карты.
+// banKey — ключ бана: вид (IP или JA4) и значение. Структура вместо
+// конкатенации строк: на горячем пути политика не должна аллоцировать.
+type banKey struct {
+	kind  uint8
+	value string
+}
+
+const (
+	banKindIP uint8 = iota + 1
+	banKindJA4
+)
+
+// banList — баны с TTL. Протухшие записи убираются при чтении и при
+// переполнении карты.
 type banList struct {
 	mu    sync.Mutex
-	until map[string]time.Time
+	until map[banKey]time.Time
 	now   func() time.Time
 	max   int
 }
 
 func newBanList(now func() time.Time) *banList {
-	return &banList{until: map[string]time.Time{}, now: now, max: policyMapMax}
+	return &banList{until: map[banKey]time.Time{}, now: now, max: policyMapMax}
 }
 
 // ban ставит бан на d; d <= 0 — не банить.
-func (b *banList) ban(key string, d time.Duration) {
-	if key == "" || d <= 0 {
+func (b *banList) ban(key banKey, d time.Duration) {
+	if key.value == "" || d <= 0 {
 		return
 	}
 	b.mu.Lock()
@@ -297,7 +316,7 @@ func (b *banList) ban(key string, d time.Duration) {
 }
 
 // banned проверяет бан и заодно выкидывает протухшую запись.
-func (b *banList) banned(key string) bool {
+func (b *banList) banned(key banKey) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	until, ok := b.until[key]
