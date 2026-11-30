@@ -78,6 +78,7 @@ type module struct {
 	// делает и не стоит ни одной проверки на запрос.
 	policy policyConfig
 	bans   *banList
+	limits *ja4Limiters
 }
 
 func (*module) Name() string { return "fingerprint" }
@@ -103,6 +104,7 @@ func (m *module) Configure(cfg map[string]string) error {
 	}
 	m.policy = p
 	m.bans = newBanList(time.Now)
+	m.limits = newJA4Limiters(p.rps, p.burst)
 	m.quic = tlsfp.NewQUICRegistry()
 	m.c4 = http.CanonicalHeaderKey(m.header4)
 	m.c3 = http.CanonicalHeaderKey(m.header3)
@@ -217,6 +219,11 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 			}
 			if m.policy.denied(ja4, ja3) {
 				http.Error(w, "отпечаток клиента запрещён", http.StatusForbidden)
+				return
+			}
+			if !m.limits.allow(ja4) {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "слишком много запросов", http.StatusTooManyRequests)
 				return
 			}
 		}

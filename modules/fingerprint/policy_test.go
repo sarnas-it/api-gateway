@@ -196,3 +196,39 @@ func TestPolicyBannedClientStillGetsHealth(t *testing.T) {
 		t.Fatalf("health при бане: код = %d, дошло = %v", code, reached)
 	}
 }
+
+func TestPolicyRateLimitPerJA4(t *testing.T) {
+	m := newTestModule(t, map[string]string{"ja4_rps": "1", "ja4_burst": "2"})
+	const ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1"
+	for i := 0; i < 2; i++ {
+		if code, _, _ := servePolicy(t, m, "GET", "/", "192.0.2.9:1111", ja4, ""); code != http.StatusOK {
+			t.Fatalf("запрос %d: код = %d", i, code)
+		}
+	}
+	code, retryAfter, reached := servePolicy(t, m, "GET", "/", "192.0.2.9:1111", ja4, "")
+	if code != http.StatusTooManyRequests || reached {
+		t.Fatalf("третий запрос: код = %d, дошло = %v", code, reached)
+	}
+	if retryAfter != "1" {
+		t.Fatalf("Retry-After = %q", retryAfter)
+	}
+}
+
+func TestPolicyRateLimitIgnoresOtherJA4(t *testing.T) {
+	m := newTestModule(t, map[string]string{"ja4_rps": "1", "ja4_burst": "1"})
+	servePolicy(t, m, "GET", "/", "192.0.2.9:1111", "t13d1516h2_8daaf6152771_e5627efa2ab1", "")
+	code, _, reached := servePolicy(t, m, "GET", "/", "192.0.2.9:1111", "q13d0313h3_55b375c5d22e_f902b76752af", "")
+	if code != http.StatusOK || !reached {
+		t.Fatalf("другой JA4 не должен упираться в чужой лимит: код = %d", code)
+	}
+}
+
+func TestPolicyRateLimitSkippedWithoutFingerprint(t *testing.T) {
+	m := newTestModule(t, map[string]string{"ja4_rps": "1", "ja4_burst": "1"})
+	for i := 0; i < 3; i++ {
+		code, _, reached := servePolicy(t, m, "GET", "/", "192.0.2.9:1111", "", "")
+		if code != http.StatusOK || !reached {
+			t.Fatalf("без отпечатка запрос %d: код = %d", i, code)
+		}
+	}
+}

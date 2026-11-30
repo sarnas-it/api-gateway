@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // policyConfig — правила plugins.fingerprint: что запрещать, куда не пускать
@@ -268,4 +270,42 @@ func (b *banList) sweepLocked() {
 			delete(b.until, k)
 		}
 	}
+}
+
+// ja4Limiters — token bucket на каждый отпечаток: бот с ротацией IP упирается
+// в лимит, разные браузеры за одним NAT — нет.
+type ja4Limiters struct {
+	mu    sync.Mutex
+	m     map[string]*rate.Limiter
+	r     rate.Limit
+	burst int
+	max   int
+}
+
+func newJA4Limiters(rps float64, burst int) *ja4Limiters {
+	if rps <= 0 {
+		return nil
+	}
+	return &ja4Limiters{m: map[string]*rate.Limiter{}, r: rate.Limit(rps), burst: burst, max: policyMapMax}
+}
+
+// allow: пустой ключ или выключенный лимит — пропускаем.
+func (l *ja4Limiters) allow(key string) bool {
+	if l == nil || key == "" {
+		return true
+	}
+	l.mu.Lock()
+	lim, ok := l.m[key]
+	if !ok {
+		if len(l.m) >= l.max {
+			for k := range l.m {
+				delete(l.m, k)
+				break
+			}
+		}
+		lim = rate.NewLimiter(l.r, l.burst)
+		l.m[key] = lim
+	}
+	l.mu.Unlock()
+	return lim.Allow()
 }
