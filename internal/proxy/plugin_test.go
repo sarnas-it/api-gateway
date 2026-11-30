@@ -18,10 +18,10 @@ func (testMiddleware) Wrap(next http.Handler) http.Handler {
 	})
 }
 
-func TestWrapPluginMiddleware(t *testing.T) {
-	h := wrapPluginMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestChainHTTP(t *testing.T) {
+	h := plugin.ChainHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
-	}), []plugin.Module{testMiddleware{}})
+	}), []plugin.HTTPMiddleware{testMiddleware{}})
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))

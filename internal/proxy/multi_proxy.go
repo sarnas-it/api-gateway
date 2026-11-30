@@ -33,7 +33,6 @@ import (
 	"code.sarnas.ru/api-gateway/internal/identity"
 	"code.sarnas.ru/api-gateway/internal/jwtutil"
 	"code.sarnas.ru/api-gateway/internal/permissions"
-	"code.sarnas.ru/api-gateway/pkg/plugin"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -336,22 +335,9 @@ func NewMultiProxy(cfg *config.Config, logger *zap.Logger) (*MultiProxy, error) 
 	// и ответы middleware (401/404/429).
 	handler = compressionMiddleware(mp)(handler)
 
-	// Compile-time modules are outermost: xgate modules can add middleware
-	// without touching the core chain.
-	handler = wrapPluginMiddleware(handler, plugin.Modules())
-
 	mp.handler = handler
 
 	return mp, nil
-}
-
-func wrapPluginMiddleware(next http.Handler, mods []plugin.Module) http.Handler {
-	for _, m := range mods {
-		if mw, ok := m.(plugin.HTTPMiddleware); ok {
-			next = mw.Wrap(next)
-		}
-	}
-	return next
 }
 
 // setCORSHeaders устанавливает CORS заголовки
@@ -1081,6 +1067,9 @@ func (mp *MultiProxy) handlePreflight(w http.ResponseWriter, r *http.Request) {
 }
 
 // ServeHTTP реализует http.Handler — делегирует в middleware цепочку
+// ServeHTTP проксирует запрос через внутреннюю цепочку. Middleware модулей
+// навешиваются на листенерах (plugin.ChainHTTP + SetMiddleware); прямой вызов
+// mp как http.Handler их не применит — собирайте handler через wrapMiddleware.
 func (mp *MultiProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mp.handler.ServeHTTP(w, r)
 }
@@ -1529,7 +1518,10 @@ func (mp *MultiProxy) logTargets() {
 	}
 }
 
-func (mp *MultiProxy) httpRedirectHandler() http.Handler {
+// httpRedirectHandler отдаёт plaintext-запросы на уже обёрнутый публичный
+// обработчик: иначе при redirect_http: false HTTP-порт обходил бы middleware
+// модулей (в том числе политики отпечатка).
+func (mp *MultiProxy) httpRedirectHandler(proxy http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" || r.URL.Path == "/ready" {
 			w.WriteHeader(http.StatusOK)
@@ -1543,7 +1535,7 @@ func (mp *MultiProxy) httpRedirectHandler() http.Handler {
 			return
 		}
 		if cfg.TLS == nil || !cfg.TLS.RedirectHTTP {
-			mp.ServeHTTP(w, r)
+			proxy.ServeHTTP(w, r)
 			return
 		}
 		target := fmt.Sprintf("https://%s%s", r.Host, r.URL.RequestURI())

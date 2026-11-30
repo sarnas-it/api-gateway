@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"sync"
 
 	"github.com/quic-go/quic-go"
@@ -94,6 +95,16 @@ func resolveConfigurable(values map[string]map[string]string) (map[string]Config
 		out[name] = c
 	}
 	return out, nil
+}
+
+// ChainHTTP навешивает middleware модулей на обработчик: первый
+// зарегистрированный оказывается снаружи. Единая точка сборки цепочки —
+// иначе модуль можно обернуть дважды и сломать stateful-логику.
+func ChainHTTP(next http.Handler, mws []HTTPMiddleware) http.Handler {
+	for i := len(mws) - 1; i >= 0; i-- {
+		next = mws[i].Wrap(next)
+	}
+	return next
 }
 
 // HTTPMiddlewares returns compiled modules that wrap the public handler, in

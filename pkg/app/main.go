@@ -85,11 +85,7 @@ func Main() {
 	}
 	if mws := plugin.HTTPMiddlewares(); len(mws) > 0 {
 		p.SetMiddleware(func(next http.Handler) http.Handler {
-			// Регистрация в init() — первая снаружи, последняя ближе к прокси.
-			for i := len(mws) - 1; i >= 0; i-- {
-				next = mws[i].Wrap(next)
-			}
-			return next
+			return plugin.ChainHTTP(next, mws)
 		})
 		log.Info("Applied HTTP middleware modules", zap.Int("count", len(mws)))
 	}

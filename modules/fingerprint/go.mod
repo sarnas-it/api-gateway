@@ -5,6 +5,7 @@ go 1.26.9
 require (
 	code.sarnas.ru/api-gateway v0.0.0
 	github.com/quic-go/quic-go v0.64.1
+	golang.org/x/time v0.15.0
 )
 
 require (

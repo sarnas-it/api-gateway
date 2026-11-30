@@ -8,9 +8,11 @@ package fingerprint
 import (
 	"context"
 	"crypto/tls"
+	"expvar"
 	"net"
 	"net/http"
 	"sync"
+	"time"
 
 	"code.sarnas.ru/api-gateway/pkg/plugin"
 	"code.sarnas.ru/api-gateway/pkg/tlsfp"
@@ -22,6 +24,14 @@ type ctxKey struct{}
 
 // sourceGateway — значение заголовка источника: отпечаток посчитал шлюз.
 const sourceGateway = "gateway"
+
+// Метрики отказов: видны в /metrics (expvar) рядом с остальными счётчиками.
+var (
+	metricDenied     = expvar.NewInt("fingerprint_denied_total")
+	metricLimited    = expvar.NewInt("fingerprint_limited_total")
+	metricTrap       = expvar.NewInt("fingerprint_trap_total")
+	metricBannedHits = expvar.NewInt("fingerprint_banned_total")
+)
 
 // fpValues — готовые значения заголовков. READ ONLY: создаются один раз на
 // соединение и только читаются дальше, поэтому не пулятся — пул потребовал бы
@@ -73,6 +83,11 @@ type module struct {
 	c4 string
 	c3 string
 	cs string
+	// policy — правила deny/ловушек/лимита; пустая конфигурация ничего не
+	// делает и не стоит ни одной проверки на запрос.
+	policy policyConfig
+	bans   *banList
+	limits *ja4Limiters
 }
 
 func (*module) Name() string { return "fingerprint" }
@@ -92,6 +107,13 @@ func (m *module) Configure(cfg map[string]string) error {
 		m.headerS = "X-FP-Source"
 	}
 	m.enabled = cfg["enabled"] != "false"
+	p, err := parsePolicyConfig(cfg)
+	if err != nil {
+		return err
+	}
+	m.policy = p
+	m.bans = newBanList(time.Now)
+	m.limits = newJA4Limiters(p.rps, p.burst)
 	m.quic = tlsfp.NewQUICRegistry()
 	m.c4 = http.CanonicalHeaderKey(m.header4)
 	m.c3 = http.CanonicalHeaderKey(m.header3)
@@ -176,19 +198,62 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 		delete(r.Header, m.c3)
 		delete(r.Header, m.cs)
 
+		var v fpValues
 		if h, ok := r.Context().Value(ctxKey{}).(*holder); ok {
 			// values() один раз на соединение; дальше — только чтение.
-			if v := h.values(); len(v.ja4v) > 0 || len(v.ja3v) > 0 {
-				if len(v.ja4v) > 0 {
-					r.Header[m.c4] = v.ja4v
+			v = *h.values()
+		}
+		var ja4, ja3 string
+		if len(v.ja4v) > 0 {
+			ja4 = v.ja4v[0]
+		}
+		if len(v.ja3v) > 0 {
+			ja3 = v.ja3v[0]
+		}
+
+		// Проверки политики не отменяют заголовки отпечатка: апстрим на
+		// health/metrics (exclude_paths) тоже должен видеть, кто пришёл.
+		if m.policy.active() {
+			reqPath := cleanPath(r.URL.Path)
+			if !m.policy.excluded(reqPath) {
+				ip := remoteIP(r)
+				if m.bans.banned(banKey{banKindIP, ip}) || (ja4 != "" && m.bans.banned(banKey{banKindJA4, ja4})) {
+					metricBannedHits.Add(1)
+					http.Error(w, "клиент заблокирован", http.StatusForbidden)
+					return
 				}
-				if len(v.ja3v) > 0 {
-					r.Header[m.c3] = v.ja3v
+				if m.policy.trapped(reqPath) {
+					metricTrap.Add(1)
+					m.bans.ban(banKey{banKindIP, ip}, m.policy.banFor)
+					if ja4 != "" {
+						m.bans.ban(banKey{banKindJA4, ja4}, m.policy.banFor)
+					}
+					// 404 без тела: не подтверждаем, что путь вообще есть.
+					w.WriteHeader(http.StatusNotFound)
+					return
 				}
-				if len(v.srcv) > 0 {
-					r.Header[m.cs] = v.srcv
+				if m.policy.denied(ja4, ja3) {
+					metricDenied.Add(1)
+					http.Error(w, "отпечаток клиента запрещён", http.StatusForbidden)
+					return
+				}
+				if !m.limits.allow(ja4) {
+					metricLimited.Add(1)
+					w.Header().Set("Retry-After", "1")
+					http.Error(w, "слишком много запросов", http.StatusTooManyRequests)
+					return
 				}
 			}
+		}
+
+		if len(v.ja4v) > 0 {
+			r.Header[m.c4] = v.ja4v
+		}
+		if len(v.ja3v) > 0 {
+			r.Header[m.c3] = v.ja3v
+		}
+		if len(v.srcv) > 0 {
+			r.Header[m.cs] = v.srcv
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -199,6 +264,7 @@ func (m *module) Wrap(next http.Handler) http.Handler {
 func newModule() *module {
 	m := &module{enabled: true, header4: "X-JA4", header3: "X-JA3", headerS: "X-FP-Source"}
 	m.quic = tlsfp.NewQUICRegistry()
+	m.bans = newBanList(time.Now)
 	m.c4 = http.CanonicalHeaderKey(m.header4)
 	m.c3 = http.CanonicalHeaderKey(m.header3)
 	m.cs = http.CanonicalHeaderKey(m.headerS)
